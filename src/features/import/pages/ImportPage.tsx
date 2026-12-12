@@ -53,6 +53,8 @@ export function ImportPage() {
   const [assignedWorkerId, setAssignedWorkerId] = useState<string>('');
   const [deliveryDate, setDeliveryDate] = useState<string>('');
   const [activeTab, setActiveTab] = useState<'summary' | 'skus' | 'parties' | 'invoices'>('summary');
+  // Picklist whose total-mismatch the user has explicitly acknowledged (keyed by picklist number)
+  const [ackedPicklist, setAckedPicklist] = useState<string | null>(null);
 
   // SKU table state
   const [skuSearch, setSkuSearch] = useState('');
@@ -65,6 +67,9 @@ export function ImportPage() {
   const [historicalParsed, setHistoricalParsed] = useState<ParsedHistoricalSalesResult | null>(null);
 
   const { data: workers = [] } = useQuery({ queryKey: ['workers'], queryFn: getWorkers });
+
+  const validationBlocked =
+    parsedPicklist?.validation?.status === 'mismatch' && ackedPicklist !== parsedPicklist.picklistNumber;
 
   const importMutation = useMutation({
     mutationFn: async () => {
@@ -445,6 +450,12 @@ export function ImportPage() {
       {/* Step 2: Parsed Preview & Reconciliation Section */}
       {parsedPicklist && matchResult && (
         <div className="space-y-6">
+          <PicklistCheckBanner
+            picklist={parsedPicklist}
+            acked={ackedPicklist === parsedPicklist.picklistNumber}
+            onAck={(v) => setAckedPicklist(v ? parsedPicklist.picklistNumber : null)}
+          />
+
           {/* Overview Cards: SKU matching and Party matching strictly separated */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             <Card className="p-4">
@@ -921,11 +932,13 @@ export function ImportPage() {
             <Button
               size="lg"
               loading={importMutation.isPending}
-              disabled={!deliveryDate || !assignedWorkerId}
+              disabled={!deliveryDate || !assignedWorkerId || validationBlocked}
               onClick={() => importMutation.mutate()}
               icon={<CheckCircle2 className="h-5 w-5" />}
             >
-              {!deliveryDate && !assignedWorkerId
+              {validationBlocked
+                ? 'Resolve the Picklist Check Above to Continue'
+                : !deliveryDate && !assignedWorkerId
                 ? 'Select Delivery Date & Worker to Continue'
                 : !deliveryDate
                   ? 'Select Delivery Date to Continue'
@@ -945,6 +958,73 @@ export function ImportPage() {
         parsed={historicalParsed}
         onSuccess={handleHistoricalSuccess}
       />
+    </div>
+  );
+}
+
+
+/**
+ * Shows the parser's warnings (previously never displayed) and the result of cross-checking the
+ * invoice table against the printed Total row. A mismatch blocks the import until acknowledged.
+ */
+function PicklistCheckBanner({
+  picklist, acked, onAck,
+}: {
+  picklist: ParsedPicklist;
+  acked: boolean;
+  onAck: (v: boolean) => void;
+}) {
+  const v = picklist.validation;
+  const otherWarnings = picklist.warnings.filter(w => !w.startsWith('Invoice table check:'));
+  if (!v && otherWarnings.length === 0) return null;
+
+  const tone =
+    v?.status === 'mismatch'
+      ? 'border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300'
+      : v?.status === 'unverified' || otherWarnings.length > 0
+        ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300'
+        : 'border-green-300 bg-green-50 text-green-800 dark:border-green-800 dark:bg-green-950/30 dark:text-green-300';
+
+  return (
+    <div className={`rounded-xl border p-4 text-sm ${tone}`}>
+      {v?.status === 'verified' && (
+        <div className="flex items-start gap-2 font-medium">
+          <CheckCircle2 className="h-5 w-5 shrink-0" />
+          <span>
+            Verified: {v.rowCount} invoices, Net Payable {formatCurrency(v.parsedTotal)} matches the printed total.
+          </span>
+        </div>
+      )}
+      {v?.status === 'mismatch' && (
+        <div className="flex items-start gap-2 font-semibold">
+          <AlertTriangle className="h-5 w-5 shrink-0" />
+          <span>The parsed rows do not reconcile with the printed totals. Check the PDF before importing.</span>
+        </div>
+      )}
+      {v?.status === 'unverified' && (
+        <div className="flex items-start gap-2 font-medium">
+          <AlertCircle className="h-5 w-5 shrink-0" />
+          <span>Could not verify the total ({v.rowCount} invoices parsed, {formatCurrency(v.parsedTotal)}).</span>
+        </div>
+      )}
+
+      {v && v.status !== 'verified' && v.issues.length > 0 && (
+        <ul className="mt-2 list-disc space-y-1 pl-9">
+          {v.issues.map((issue, i) => <li key={i}>{issue}</li>)}
+        </ul>
+      )}
+      {otherWarnings.length > 0 && (
+        <ul className={`list-disc space-y-1 pl-9 ${v && v.status !== 'verified' ? 'mt-2' : 'mt-2'}`}>
+          {otherWarnings.map((w, i) => <li key={i}>{w}</li>)}
+        </ul>
+      )}
+
+      {v?.status === 'mismatch' && (
+        <label className="mt-3 flex cursor-pointer items-center gap-2 pl-0 font-medium">
+          <input type="checkbox" checked={acked} onChange={(e) => onAck(e.target.checked)} className="h-4 w-4" />
+          I compared this with the PDF and want to import anyway
+        </label>
+      )}
     </div>
   );
 }

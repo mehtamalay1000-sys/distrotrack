@@ -1,10 +1,11 @@
 import {
   extractPDFText, normalizeText, parseNumber, normalizeCode,
   isProductTableHeader, isTableEndMarker, validateProductRow,
-  isNonProductLabel, isValidSKU,
+  isNonProductLabel, isValidSKU, rebuildTableRows,
 } from './helpers';
 import { getOfficialProductName } from '@/features/products/data/productMaster';
-import type { ParsedPicklist, ParsedPicklistParty, ParsedPicklistItem, ParsedPicklistLoadItem } from './types';
+import { validateInvoiceTable } from './picklistValidation';
+import type { ParsedPicklist, ParsedPicklistParty, ParsedPicklistItem, ParsedPicklistLoadItem, PicklistValidation } from './types';
 
 /**
  * Parses Colgate SAP Picklist PDF across all pages.
@@ -75,102 +76,170 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
     warnings.push('Picklist number not found in PDF header; generated fallback number.');
   }
 
-  // 2. Extract Customer Parties & Invoices from Page 3 ("List of invoice with reference")
-  const partyMap = new Map<string, ParsedPicklistParty>();
-  let inInvoiceTable = false;
+  // 2. Extract Customer Parties & Invoices from the "List of invoice with reference" table.
+  //    Runs as a function so it can be applied to (a) the legacy per-y line grouping and
+  //    (b) rows reassembled from their Customer No. anchors (fixes wrapped party names).
+  interface InvoiceTableResult {
+    partyMap: Map<string, ParsedPicklistParty>;
+    rowNets: number[];
+    lastSrNo: number | null;
+    printedTotals: number[];
+    notes: string[];
+  }
 
-  for (const page of pages) {
-    for (let lineIdx = 0; lineIdx < page.lines.length; lineIdx++) {
-      const rawLine = page.lines[lineIdx];
-      let line = normalizeText(rawLine);
+  const parseInvoiceTable = (sourcePages: { pageNumber: number; lines: string[] }[]): InvoiceTableResult => {
+    const partyMap = new Map<string, ParsedPicklistParty>();
+    let inInvoiceTable = false;
+    const notes: string[] = [];
 
-      if (line.toLowerCase().includes('list of invoice with reference')) {
-        inInvoiceTable = true;
-        console.log(`[PICKLIST PARSER] Invoice reference table start detected on page ${page.pageNumber}`);
-        continue;
-      }
+    // Cross-check trackers (see picklistValidation.ts): every distinct invoice row, the highest Sr No,
+    // and the "Total:" row(s) printed under the table.
+    const rowNetByInvoice = new Map<string, number>();
+    const partyFirstInvoice = new Map<string, string>();
+    const printedTotals: number[] = [];
+    let lastSrNo: number | null = null;
 
-      if (inInvoiceTable) {
-        // Table end check
-        if (/^grand\s*total/i.test(line) || /^total\s*value/i.test(line)) {
-          console.log(`[PICKLIST PARSER] Invoice reference table end detected on page ${page.pageNumber}: "${line}"`);
-          inInvoiceTable = false;
+      for (const page of sourcePages) {
+      for (let lineIdx = 0; lineIdx < page.lines.length; lineIdx++) {
+        const rawLine = page.lines[lineIdx];
+        let line = normalizeText(rawLine);
+
+        if (line.toLowerCase().includes('list of invoice with reference')) {
+          inInvoiceTable = true;
+          console.log(`[PICKLIST PARSER] Invoice reference table start detected on page ${page.pageNumber}`);
           continue;
         }
 
-        // Multiline customer row joiner:
-        // If line starts with "SrNo S... C...", but invoice number & totals wrapped onto next line (e.g. wrapped "(WALZADE) A37A506295...")
-        if (
-          /^\d{1,3}\s+[A-Z0-9]{6,14}\s+[A-Z0-9]{6,14}/.test(line) &&
-          !/[A-Z0-9]{6,15}\s+[\d\s.-]+$/.test(line) &&
-          lineIdx + 1 < page.lines.length
-        ) {
-          const nextLine = normalizeText(page.lines[lineIdx + 1]);
-          if (/[A-Z0-9]{6,15}\s+[\d\s.-]+$/.test(nextLine) || /^\(/.test(nextLine)) {
-            line = `${line} ${nextLine}`;
-            lineIdx++; // skip joined next line
+        if (inInvoiceTable) {
+          // Table end check
+          if (/^grand\s*total/i.test(line) || /^total\s*value/i.test(line)) {
+            console.log(`[PICKLIST PARSER] Invoice reference table end detected on page ${page.pageNumber}: "${line}"`);
+            inInvoiceTable = false;
+            continue;
           }
-        }
 
-        // Match invoice table row:
-        // Pattern 1: SrNo + ShipTo (S...) + CustomerCode (C...) + Party Name + InvoiceNo (A37...) + numeric values...
-        // e.g. "1 S000022228 C000727249 RAJESH KIRANA A37A506290 1542.85 -24.20 0.00 75.94 1594.59 0.00 0.00 1595.00"
-        let custCode = '';
-        let custName = '';
-        let invoiceNo = '';
-        let netPayable = 0;
+          // Printed "Total:" row under the invoice table. The last number on it is the Net Payable total.
+          if (/^total\s*:/i.test(line)) {
+            const nums = line.replace(/^total\s*:/i, '').replace(/-\s+(?=\d)/g, '-').match(/-?\d+(?:\.\d+)?/g);
+            if (nums && nums.length > 0) printedTotals.push(parseNumber(nums[nums.length - 1]));
+            continue;
+          }
 
-        const invRowMatch = line.match(/^(\d{1,3})\s+([A-Z0-9]{6,14})\s+([A-Z0-9]{6,14})\s+(.+?)\s+([A-Z0-9]{6,15})\s+([\d\s.-]+)$/);
-        if (invRowMatch) {
-          custCode = normalizeCode(invRowMatch[3]);
-          custName = invRowMatch[4].trim();
-          invoiceNo = invRowMatch[5];
-          const numTokens = invRowMatch[6].trim().match(/-?[\d]+(?:\.[\d]+)?/g) || [];
-          netPayable = numTokens.length > 0 ? parseNumber(numTokens[numTokens.length - 1]) : 0;
-        } else {
-          // Pattern 2: SrNo + [Optional SalesRep S...] + CustomerCode (C...) + Party Name + InvoiceNo + numbers
-          const invRowMatch2 = line.match(/^(\d{1,3})\s+(?:[A-Z0-9]{6,14}\s+)?([C][A-Z0-9]{6,12})\s+(.+?)\s+([A-Z0-9]{6,15})\s+([\d\s.-]+)$/i);
-          if (invRowMatch2) {
-            custCode = normalizeCode(invRowMatch2[2]);
-            custName = invRowMatch2[3].trim();
-            invoiceNo = invRowMatch2[4];
-            const numTokens = invRowMatch2[5].trim().match(/-?[\d]+(?:\.[\d]+)?/g) || [];
+          // Multiline customer row joiner:
+          // If line starts with "SrNo S... C...", but invoice number & totals wrapped onto next line (e.g. wrapped "(WALZADE) A37A506295...")
+          if (
+            /^\d{1,3}\s+[A-Z0-9]{6,14}\s+[A-Z0-9]{6,14}/.test(line) &&
+            !/[A-Z0-9]{6,15}\s+[\d\s.-]+$/.test(line) &&
+            lineIdx + 1 < page.lines.length
+          ) {
+            const nextLine = normalizeText(page.lines[lineIdx + 1]);
+            if (/[A-Z0-9]{6,15}\s+[\d\s.-]+$/.test(nextLine) || /^\(/.test(nextLine)) {
+              line = `${line} ${nextLine}`;
+              lineIdx++; // skip joined next line
+            }
+          }
+
+          // Match invoice table row:
+          // Pattern 1: SrNo + ShipTo (S...) + CustomerCode (C...) + Party Name + InvoiceNo (A37...) + numeric values...
+          // e.g. "1 S000022228 C000727249 RAJESH KIRANA A37A506290 1542.85 -24.20 0.00 75.94 1594.59 0.00 0.00 1595.00"
+          let custCode = '';
+          let custName = '';
+          let invoiceNo = '';
+          let netPayable = 0;
+          let srNo = 0;
+
+          const invRowMatch = line.match(/^(\d{1,3})\s+([A-Z0-9]{6,14})\s+([A-Z0-9]{6,14})\s+(.+?)\s+([A-Z0-9]{6,15})\s+([\d\s.-]+)$/);
+          if (invRowMatch) {
+            srNo = parseInt(invRowMatch[1], 10);
+            custCode = normalizeCode(invRowMatch[3]);
+            custName = invRowMatch[4].trim();
+            invoiceNo = invRowMatch[5];
+            const numTokens = invRowMatch[6].trim().match(/-?[\d]+(?:\.[\d]+)?/g) || [];
             netPayable = numTokens.length > 0 ? parseNumber(numTokens[numTokens.length - 1]) : 0;
-          }
-        }
-
-        // Clean any leading Customer Code that got stuck in custName
-        if (/^[CS]\d{6,12}\s+/i.test(custName)) {
-          const parts = custName.split(/\s+/);
-          const realCode = normalizeCode(parts[0]);
-          const realName = parts.slice(1).join(' ').trim();
-          if (realName) {
-            custCode = realCode;
-            custName = realName;
-          }
-        }
-
-        // Ensure party is recorded with canonical party name (never a customer code)
-        if (custCode && custName && !custName.toLowerCase().includes('total') && !/^[CS]0*\d+$/i.test(custName)) {
-          if (!partyMap.has(custCode)) {
-            partyMap.set(custCode, {
-              partyCode: custCode,
-              partyName: custName,
-              items: [],
-              totalAmount: netPayable,
-            });
-            console.log(`[PICKLIST PARSER] Extracted Party: ${custCode} - "${custName}" (Invoice ${invoiceNo}, Net ₹${netPayable})`);
           } else {
-            const party = partyMap.get(custCode)!;
-            if (netPayable > 0) party.totalAmount = netPayable;
-            if (custName && (!party.partyName || /^[CS]0*\d+$/i.test(party.partyName))) {
-              party.partyName = custName;
+            // Pattern 2: SrNo + [Optional SalesRep S...] + CustomerCode (C...) + Party Name + InvoiceNo + numbers
+            const invRowMatch2 = line.match(/^(\d{1,3})\s+(?:[A-Z0-9]{6,14}\s+)?([C][A-Z0-9]{6,12})\s+(.+?)\s+([A-Z0-9]{6,15})\s+([\d\s.-]+)$/i);
+            if (invRowMatch2) {
+              srNo = parseInt(invRowMatch2[1], 10);
+              custCode = normalizeCode(invRowMatch2[2]);
+              custName = invRowMatch2[3].trim();
+              invoiceNo = invRowMatch2[4];
+              const numTokens = invRowMatch2[5].trim().match(/-?[\d]+(?:\.[\d]+)?/g) || [];
+              netPayable = numTokens.length > 0 ? parseNumber(numTokens[numTokens.length - 1]) : 0;
+            }
+          }
+
+          // Clean any leading Customer Code that got stuck in custName
+          if (/^[CS]\d{6,12}\s+/i.test(custName)) {
+            const parts = custName.split(/\s+/);
+            const realCode = normalizeCode(parts[0]);
+            const realName = parts.slice(1).join(' ').trim();
+            if (realName) {
+              custCode = realCode;
+              custName = realName;
+            }
+          }
+
+          // Ensure party is recorded with canonical party name (never a customer code)
+          if (custCode && custName && !custName.toLowerCase().includes('total') && !/^[CS]0*\d+$/i.test(custName)) {
+            if (invoiceNo) rowNetByInvoice.set(invoiceNo.toUpperCase(), netPayable);
+            if (srNo > 0) lastSrNo = Math.max(lastSrNo ?? 0, srNo);
+
+            if (!partyMap.has(custCode)) {
+              partyFirstInvoice.set(custCode, invoiceNo.toUpperCase());
+              partyMap.set(custCode, {
+                partyCode: custCode,
+                partyName: custName,
+                items: [],
+                totalAmount: netPayable,
+              });
+              console.log(`[PICKLIST PARSER] Extracted Party: ${custCode} - "${custName}" (Invoice ${invoiceNo}, Net ₹${netPayable})`);
+            } else {
+              const party = partyMap.get(custCode)!;
+              if (invoiceNo && invoiceNo.toUpperCase() !== partyFirstInvoice.get(custCode)) {
+                notes.push(
+                  `Customer ${custCode} (${custName}) appears on more than one invoice; the party total keeps only the last invoice amount (\u20B9${netPayable}).`
+                );
+              }
+              if (netPayable > 0) party.totalAmount = netPayable;
+              if (custName && (!party.partyName || /^[CS]0*\d+$/i.test(party.partyName))) {
+                party.partyName = custName;
+              }
             }
           }
         }
       }
     }
+
+    return { partyMap, rowNets: Array.from(rowNetByInvoice.values()), lastSrNo, printedTotals, notes };
+  };
+
+  // Pass 1: legacy grouping (unchanged behaviour for single-line rows)
+  const rank = (v: PicklistValidation) => (v.status === 'verified' ? 2 : v.status === 'unverified' ? 1 : 0);
+  let invoiceTable = parseInvoiceTable(pages);
+  let validation = validateInvoiceTable(invoiceTable);
+
+  // Pass 2: table-aware reassembly. Kept only if it validates at least as well as pass 1
+  // (on a tie it wins, because it keeps wrapped party names whole, e.g. "SAPTSHRUNGI GENERAL STORES").
+  try {
+    const rebuiltPages = pages.map(pg => ({ pageNumber: pg.pageNumber, lines: rebuildTableRows(pg) }));
+    const rebuiltTable = parseInvoiceTable(rebuiltPages);
+    const rebuiltValidation = validateInvoiceTable(rebuiltTable);
+    if (rank(rebuiltValidation) >= rank(validation) && rebuiltTable.partyMap.size >= invoiceTable.partyMap.size) {
+      if (rebuiltTable.partyMap.size !== invoiceTable.partyMap.size || rank(rebuiltValidation) > rank(validation)) {
+        warnings.push(
+          `Invoice table was reassembled row-by-row (${invoiceTable.partyMap.size} -> ${rebuiltTable.partyMap.size} parties) because the standard text grouping split wrapped rows.`
+        );
+      }
+      invoiceTable = rebuiltTable;
+      validation = rebuiltValidation;
+    }
+  } catch (err) {
+    console.warn('[PICKLIST PARSER] Table-aware row reassembly failed; using standard grouping.', err);
   }
+
+  const partyMap = invoiceTable.partyMap;
+  warnings.push(...invoiceTable.notes);
 
   // 3. Extract aggregate Product Picking List with table-boundary detection
   const allItems: ParsedPicklistItem[] = [];
@@ -392,6 +461,9 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
     warnings.push('No valid product rows found in the picklist product table. Check the PDF structure and console debug output.');
   }
 
+  validation.issues.forEach(issue => warnings.push(`Invoice table check: ${issue}`));
+  console.log(`[PICKLIST PARSER] Invoice table check: ${validation.status} (${validation.rowCount} rows, parsed \u20B9${validation.parsedTotal}, printed ${validation.printedTotal ?? 'n/a'})`);
+
   const parties = Array.from(partyMap.values());
   const calculatedTotal = totalValueFromHeader > 0 ? totalValueFromHeader : parties.reduce((sum, p) => sum + p.totalAmount, 0);
 
@@ -430,5 +502,6 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
     pageCount,
     rawText: fullText,
     warnings,
+    validation,
   };
 }

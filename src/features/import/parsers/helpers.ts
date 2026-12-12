@@ -1,9 +1,17 @@
 import { getProductMasterSKUs } from '@/features/products/data/productMaster';
 
+export interface PDFTextItem {
+  x: number;
+  y: number;
+  text: string;
+}
+
 export interface PDFPageText {
   pageNumber: number;
   text: string;
   lines: string[];
+  /** Raw positioned text items (unrounded), used for table-aware row reassembly. */
+  items?: PDFTextItem[];
 }
 
 /**
@@ -48,9 +56,11 @@ export async function extractPDFText(file: File): Promise<{ pages: PDFPageText[]
     
     // Group text items by Y coordinates to form proper physical lines
     const lineMap = new Map<number, { x: number; text: string }[]>();
+    const rawItems: PDFTextItem[] = [];
     
     for (const item of textContent.items) {
       if ('str' in item && item.str.trim()) {
+        rawItems.push({ x: item.transform[4], y: item.transform[5], text: item.str.trim() });
         const y = Math.round(item.transform[5]); // Y coordinate
         const x = Math.round(item.transform[4]); // X coordinate
         
@@ -76,6 +86,7 @@ export async function extractPDFText(file: File): Promise<{ pages: PDFPageText[]
       pageNumber: i,
       text: pageTextStr,
       lines: pageLines,
+      items: rawItems,
     });
     fullText += `\n--- PAGE ${i} ---\n` + pageTextStr;
   }
@@ -417,4 +428,109 @@ export function isProductTableHeader(line: string): boolean {
 export function isTableEndMarker(line: string): boolean {
   const normalized = normalizeText(line);
   return TABLE_END_MARKERS.some(p => p.test(normalized));
+}
+
+
+/** Customer No. cell, e.g. C000727781 - present exactly once on every invoice-table row. */
+const CUSTOMER_CODE_RE = /^C\d{6,12}$/i;
+const NUMERIC_CELL_RE = /^-?\d[\d,]*\.\d+$/;
+
+/**
+ * Table-aware row reassembly for the SAP "List of invoice with reference" table.
+ *
+ * extractPDFText() groups text by exact y-coordinate, so a row whose Name wraps onto two lines
+ * (e.g. "SAPTSHRUNGI GENERAL" / "STORES") is torn apart: the continuation becomes its own line, or
+ * the whole row loses its name and fails to parse. Here every row is anchored on its Customer No.
+ * cell, and every text item that lies within half a row-pitch of that anchor is pulled into the row.
+ * Name fragments above / on / below the anchor are spliced back between the customer code and the
+ * invoice number, top to bottom, so the row reads "Sr SalesRep C-code FULL NAME Invoice numbers...".
+ *
+ * Pages without customer-code anchors are returned unchanged. The caller validates the result
+ * against the printed Total row and only keeps it if it is at least as good as the legacy grouping.
+ */
+export function rebuildTableRows(page: PDFPageText): string[] {
+  const items = page.items;
+  if (!items || items.length === 0) return page.lines;
+
+  const anchors = items.filter(it => CUSTOMER_CODE_RE.test(it.text)).sort((a, b) => b.y - a.y);
+  if (anchors.length === 0) return page.lines;
+
+  // Row pitch = median gap between consecutive anchors (fallback for a single row)
+  let pitch = 20;
+  if (anchors.length > 1) {
+    const gaps = anchors.slice(1).map((a, i) => anchors[i].y - a.y).filter(g => g > 1).sort((a, b) => a - b);
+    if (gaps.length) pitch = gaps[Math.floor(gaps.length / 2)];
+  }
+  const reach = pitch * 0.5 + 0.5;
+
+  // Assign each item to its nearest anchor, if within reach
+  const bands = anchors.map(a => ({ anchor: a, members: [] as PDFTextItem[] }));
+  const leftovers: PDFTextItem[] = [];
+  for (const it of items) {
+    let best = -1, bestDist = Infinity;
+    for (let i = 0; i < anchors.length; i++) {
+      const d = Math.abs(it.y - anchors[i].y);
+      if (d < bestDist) { bestDist = d; best = i; }
+    }
+    if (best >= 0 && bestDist <= reach) bands[best].members.push(it);
+    else leftovers.push(it);
+  }
+
+  const out: { y: number; text: string }[] = [];
+
+  for (const band of bands) {
+    const aY = band.anchor.y;
+    const onLine = band.members.filter(m => Math.abs(m.y - aY) <= 1.5).sort((a, b) => a.x - b.x);
+    const fragmentLines = (above: boolean) => {
+      const frag = band.members.filter(m => above ? m.y > aY + 1.5 : m.y < aY - 1.5);
+      const byY = new Map<number, PDFTextItem[]>();
+      for (const f of frag) {
+        const key = Math.round(f.y);
+        if (!byY.has(key)) byY.set(key, []);
+        byY.get(key)!.push(f);
+      }
+      return Array.from(byY.entries())
+        .sort((a, b) => b[0] - a[0]) // top to bottom
+        .map(([, fs]) => fs.sort((a, b) => a.x - b.x).map(f => f.text).join(' '));
+    };
+    const aboveText = fragmentLines(true);
+    const belowText = fragmentLines(false);
+
+    // Position of the customer code and of the invoice number (last non-numeric cell before the first amount)
+    const codeIdx = onLine.findIndex(m => m === band.anchor);
+    let firstNumIdx = onLine.findIndex((m, i) => i > codeIdx && NUMERIC_CELL_RE.test(m.text));
+    if (firstNumIdx < 0) firstNumIdx = onLine.length;
+    const invoiceIdx = firstNumIdx - 1;
+
+    let tokens: string[];
+    if (codeIdx < 0 || invoiceIdx <= codeIdx) {
+      // Cannot locate the invoice cell - fall back to plain left-to-right with fragments after the code
+      tokens = [
+        ...onLine.slice(0, codeIdx + 1).map(m => m.text), ...aboveText, ...belowText,
+        ...onLine.slice(codeIdx + 1).map(m => m.text),
+      ];
+    } else {
+      tokens = [
+        ...onLine.slice(0, codeIdx + 1).map(m => m.text),
+        ...aboveText,
+        ...onLine.slice(codeIdx + 1, invoiceIdx).map(m => m.text), // name words that sit on the anchor line
+        ...belowText,
+        ...onLine.slice(invoiceIdx).map(m => m.text),
+      ];
+    }
+    out.push({ y: aY, text: tokens.join(' ').replace(/\s+/g, ' ').trim() });
+  }
+
+  // Everything outside the row bands (headers, Total row, footers) keeps the legacy per-y grouping
+  const lo = new Map<number, PDFTextItem[]>();
+  for (const it of leftovers) {
+    const key = Math.round(it.y);
+    if (!lo.has(key)) lo.set(key, []);
+    lo.get(key)!.push(it);
+  }
+  for (const [y, its] of lo.entries()) {
+    out.push({ y, text: its.sort((a, b) => a.x - b.x).map(i => i.text).join(' ').replace(/\s+/g, ' ').trim() });
+  }
+
+  return out.filter(l => l.text).sort((a, b) => b.y - a.y).map(l => l.text);
 }

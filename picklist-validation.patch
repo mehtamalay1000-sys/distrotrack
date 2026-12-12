@@ -1,0 +1,1216 @@
+diff --git a/scripts/inspect-picklist.ts b/scripts/inspect-picklist.ts
+new file mode 100644
+index 0000000..4393c9f
+--- /dev/null
++++ b/scripts/inspect-picklist.ts
+@@ -0,0 +1,26 @@
++/**
++ * Diagnostic: run the real picklist parser on a PDF and print what it found.
++ * Usage:  npx tsx scripts/inspect-picklist.ts path/to/picklist.pdf
++ * Prints the invoice-table check (Net Payable sum vs printed Total), every party row, and product counts.
++ */
++import { readFileSync } from 'node:fs';
++import { basename } from 'node:path';
++import { parsePicklist } from '../src/features/import/parsers/picklistParser';
++
++const path = process.argv[2];
++if (!path) { console.error('Usage: npx tsx scripts/inspect-picklist.ts <picklist.pdf>'); process.exit(1); }
++
++const realLog = console.log;
++console.log = () => {}; // silence the parser's debug logging
++const r = await parsePicklist(new File([readFileSync(path)], basename(path), { type: 'application/pdf' }));
++console.log = realLog;
++
++const v = r.validation;
++console.log(`\nFile: ${basename(path)}  |  pages: ${r.pageCount}`);
++console.log(`Picklist: ${r.picklistNumber}  |  Route: ${r.routeName}  |  Date: ${r.date}`);
++console.log(`Invoice table check: ${v?.status.toUpperCase()}  (${v?.rowCount} rows${v?.expectedRows ? ` of ${v.expectedRows}` : ''}; ` +
++            `parsed Rs.${v?.parsedTotal} vs printed Rs.${v?.printedTotal ?? 'not found'})`);
++r.warnings.forEach(w => console.log(`  ! ${w}`));
++console.log(`\nParties (${r.parties.length}):`);
++r.parties.forEach((p, i) => console.log(`  ${String(i + 1).padStart(2)}. ${p.partyCode.padEnd(11)} ${p.partyName.padEnd(30)} Rs.${p.totalAmount}`));
++console.log(`\nProducts: ${r.items.length} rows, ${r.loadItems?.length ?? 0} distinct SKUs in the load manifest`);
+diff --git a/src/features/import/pages/ImportPage.tsx b/src/features/import/pages/ImportPage.tsx
+index 39f42b8..b22d771 100644
+--- a/src/features/import/pages/ImportPage.tsx
++++ b/src/features/import/pages/ImportPage.tsx
+@@ -53,6 +53,8 @@ export function ImportPage() {
+   const [assignedWorkerId, setAssignedWorkerId] = useState<string>('');
+   const [deliveryDate, setDeliveryDate] = useState<string>('');
+   const [activeTab, setActiveTab] = useState<'summary' | 'skus' | 'parties' | 'invoices'>('summary');
++  // Picklist whose total-mismatch the user has explicitly acknowledged (keyed by picklist number)
++  const [ackedPicklist, setAckedPicklist] = useState<string | null>(null);
+ 
+   // SKU table state
+   const [skuSearch, setSkuSearch] = useState('');
+@@ -66,6 +68,9 @@ export function ImportPage() {
+ 
+   const { data: workers = [] } = useQuery({ queryKey: ['workers'], queryFn: getWorkers });
+ 
++  const validationBlocked =
++    parsedPicklist?.validation?.status === 'mismatch' && ackedPicklist !== parsedPicklist.picklistNumber;
++
+   const importMutation = useMutation({
+     mutationFn: async () => {
+       if (!parsedPicklist || !matchResult) throw new Error('No parsed data to import');
+@@ -445,6 +450,12 @@ export function ImportPage() {
+       {/* Step 2: Parsed Preview & Reconciliation Section */}
+       {parsedPicklist && matchResult && (
+         <div className="space-y-6">
++          <PicklistCheckBanner
++            picklist={parsedPicklist}
++            acked={ackedPicklist === parsedPicklist.picklistNumber}
++            onAck={(v) => setAckedPicklist(v ? parsedPicklist.picklistNumber : null)}
++          />
++
+           {/* Overview Cards: SKU matching and Party matching strictly separated */}
+           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+             <Card className="p-4">
+@@ -921,11 +932,13 @@ export function ImportPage() {
+             <Button
+               size="lg"
+               loading={importMutation.isPending}
+-              disabled={!deliveryDate || !assignedWorkerId}
++              disabled={!deliveryDate || !assignedWorkerId || validationBlocked}
+               onClick={() => importMutation.mutate()}
+               icon={<CheckCircle2 className="h-5 w-5" />}
+             >
+-              {!deliveryDate && !assignedWorkerId
++              {validationBlocked
++                ? 'Resolve the Picklist Check Above to Continue'
++                : !deliveryDate && !assignedWorkerId
+                 ? 'Select Delivery Date & Worker to Continue'
+                 : !deliveryDate
+                   ? 'Select Delivery Date to Continue'
+@@ -948,3 +961,70 @@ export function ImportPage() {
+     </div>
+   );
+ }
++
++
++/**
++ * Shows the parser's warnings (previously never displayed) and the result of cross-checking the
++ * invoice table against the printed Total row. A mismatch blocks the import until acknowledged.
++ */
++function PicklistCheckBanner({
++  picklist, acked, onAck,
++}: {
++  picklist: ParsedPicklist;
++  acked: boolean;
++  onAck: (v: boolean) => void;
++}) {
++  const v = picklist.validation;
++  const otherWarnings = picklist.warnings.filter(w => !w.startsWith('Invoice table check:'));
++  if (!v && otherWarnings.length === 0) return null;
++
++  const tone =
++    v?.status === 'mismatch'
++      ? 'border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300'
++      : v?.status === 'unverified' || otherWarnings.length > 0
++        ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300'
++        : 'border-green-300 bg-green-50 text-green-800 dark:border-green-800 dark:bg-green-950/30 dark:text-green-300';
++
++  return (
++    <div className={`rounded-xl border p-4 text-sm ${tone}`}>
++      {v?.status === 'verified' && (
++        <div className="flex items-start gap-2 font-medium">
++          <CheckCircle2 className="h-5 w-5 shrink-0" />
++          <span>
++            Verified: {v.rowCount} invoices, Net Payable {formatCurrency(v.parsedTotal)} matches the printed total.
++          </span>
++        </div>
++      )}
++      {v?.status === 'mismatch' && (
++        <div className="flex items-start gap-2 font-semibold">
++          <AlertTriangle className="h-5 w-5 shrink-0" />
++          <span>The parsed rows do not reconcile with the printed totals. Check the PDF before importing.</span>
++        </div>
++      )}
++      {v?.status === 'unverified' && (
++        <div className="flex items-start gap-2 font-medium">
++          <AlertCircle className="h-5 w-5 shrink-0" />
++          <span>Could not verify the total ({v.rowCount} invoices parsed, {formatCurrency(v.parsedTotal)}).</span>
++        </div>
++      )}
++
++      {v && v.status !== 'verified' && v.issues.length > 0 && (
++        <ul className="mt-2 list-disc space-y-1 pl-9">
++          {v.issues.map((issue, i) => <li key={i}>{issue}</li>)}
++        </ul>
++      )}
++      {otherWarnings.length > 0 && (
++        <ul className={`list-disc space-y-1 pl-9 ${v && v.status !== 'verified' ? 'mt-2' : 'mt-2'}`}>
++          {otherWarnings.map((w, i) => <li key={i}>{w}</li>)}
++        </ul>
++      )}
++
++      {v?.status === 'mismatch' && (
++        <label className="mt-3 flex cursor-pointer items-center gap-2 pl-0 font-medium">
++          <input type="checkbox" checked={acked} onChange={(e) => onAck(e.target.checked)} className="h-4 w-4" />
++          I compared this with the PDF and want to import anyway
++        </label>
++      )}
++    </div>
++  );
++}
+diff --git a/src/features/import/parsers/helpers.ts b/src/features/import/parsers/helpers.ts
+index c6411a5..795f644 100644
+--- a/src/features/import/parsers/helpers.ts
++++ b/src/features/import/parsers/helpers.ts
+@@ -1,9 +1,17 @@
+ import { getProductMasterSKUs } from '@/features/products/data/productMaster';
+ 
++export interface PDFTextItem {
++  x: number;
++  y: number;
++  text: string;
++}
++
+ export interface PDFPageText {
+   pageNumber: number;
+   text: string;
+   lines: string[];
++  /** Raw positioned text items (unrounded), used for table-aware row reassembly. */
++  items?: PDFTextItem[];
+ }
+ 
+ /**
+@@ -48,9 +56,11 @@ export async function extractPDFText(file: File): Promise<{ pages: PDFPageText[]
+     
+     // Group text items by Y coordinates to form proper physical lines
+     const lineMap = new Map<number, { x: number; text: string }[]>();
++    const rawItems: PDFTextItem[] = [];
+     
+     for (const item of textContent.items) {
+       if ('str' in item && item.str.trim()) {
++        rawItems.push({ x: item.transform[4], y: item.transform[5], text: item.str.trim() });
+         const y = Math.round(item.transform[5]); // Y coordinate
+         const x = Math.round(item.transform[4]); // X coordinate
+         
+@@ -76,6 +86,7 @@ export async function extractPDFText(file: File): Promise<{ pages: PDFPageText[]
+       pageNumber: i,
+       text: pageTextStr,
+       lines: pageLines,
++      items: rawItems,
+     });
+     fullText += `\n--- PAGE ${i} ---\n` + pageTextStr;
+   }
+@@ -418,3 +429,108 @@ export function isTableEndMarker(line: string): boolean {
+   const normalized = normalizeText(line);
+   return TABLE_END_MARKERS.some(p => p.test(normalized));
+ }
++
++
++/** Customer No. cell, e.g. C000727781 - present exactly once on every invoice-table row. */
++const CUSTOMER_CODE_RE = /^C\d{6,12}$/i;
++const NUMERIC_CELL_RE = /^-?\d[\d,]*\.\d+$/;
++
++/**
++ * Table-aware row reassembly for the SAP "List of invoice with reference" table.
++ *
++ * extractPDFText() groups text by exact y-coordinate, so a row whose Name wraps onto two lines
++ * (e.g. "SAPTSHRUNGI GENERAL" / "STORES") is torn apart: the continuation becomes its own line, or
++ * the whole row loses its name and fails to parse. Here every row is anchored on its Customer No.
++ * cell, and every text item that lies within half a row-pitch of that anchor is pulled into the row.
++ * Name fragments above / on / below the anchor are spliced back between the customer code and the
++ * invoice number, top to bottom, so the row reads "Sr SalesRep C-code FULL NAME Invoice numbers...".
++ *
++ * Pages without customer-code anchors are returned unchanged. The caller validates the result
++ * against the printed Total row and only keeps it if it is at least as good as the legacy grouping.
++ */
++export function rebuildTableRows(page: PDFPageText): string[] {
++  const items = page.items;
++  if (!items || items.length === 0) return page.lines;
++
++  const anchors = items.filter(it => CUSTOMER_CODE_RE.test(it.text)).sort((a, b) => b.y - a.y);
++  if (anchors.length === 0) return page.lines;
++
++  // Row pitch = median gap between consecutive anchors (fallback for a single row)
++  let pitch = 20;
++  if (anchors.length > 1) {
++    const gaps = anchors.slice(1).map((a, i) => anchors[i].y - a.y).filter(g => g > 1).sort((a, b) => a - b);
++    if (gaps.length) pitch = gaps[Math.floor(gaps.length / 2)];
++  }
++  const reach = pitch * 0.5 + 0.5;
++
++  // Assign each item to its nearest anchor, if within reach
++  const bands = anchors.map(a => ({ anchor: a, members: [] as PDFTextItem[] }));
++  const leftovers: PDFTextItem[] = [];
++  for (const it of items) {
++    let best = -1, bestDist = Infinity;
++    for (let i = 0; i < anchors.length; i++) {
++      const d = Math.abs(it.y - anchors[i].y);
++      if (d < bestDist) { bestDist = d; best = i; }
++    }
++    if (best >= 0 && bestDist <= reach) bands[best].members.push(it);
++    else leftovers.push(it);
++  }
++
++  const out: { y: number; text: string }[] = [];
++
++  for (const band of bands) {
++    const aY = band.anchor.y;
++    const onLine = band.members.filter(m => Math.abs(m.y - aY) <= 1.5).sort((a, b) => a.x - b.x);
++    const fragmentLines = (above: boolean) => {
++      const frag = band.members.filter(m => above ? m.y > aY + 1.5 : m.y < aY - 1.5);
++      const byY = new Map<number, PDFTextItem[]>();
++      for (const f of frag) {
++        const key = Math.round(f.y);
++        if (!byY.has(key)) byY.set(key, []);
++        byY.get(key)!.push(f);
++      }
++      return Array.from(byY.entries())
++        .sort((a, b) => b[0] - a[0]) // top to bottom
++        .map(([, fs]) => fs.sort((a, b) => a.x - b.x).map(f => f.text).join(' '));
++    };
++    const aboveText = fragmentLines(true);
++    const belowText = fragmentLines(false);
++
++    // Position of the customer code and of the invoice number (last non-numeric cell before the first amount)
++    const codeIdx = onLine.findIndex(m => m === band.anchor);
++    let firstNumIdx = onLine.findIndex((m, i) => i > codeIdx && NUMERIC_CELL_RE.test(m.text));
++    if (firstNumIdx < 0) firstNumIdx = onLine.length;
++    const invoiceIdx = firstNumIdx - 1;
++
++    let tokens: string[];
++    if (codeIdx < 0 || invoiceIdx <= codeIdx) {
++      // Cannot locate the invoice cell - fall back to plain left-to-right with fragments after the code
++      tokens = [
++        ...onLine.slice(0, codeIdx + 1).map(m => m.text), ...aboveText, ...belowText,
++        ...onLine.slice(codeIdx + 1).map(m => m.text),
++      ];
++    } else {
++      tokens = [
++        ...onLine.slice(0, codeIdx + 1).map(m => m.text),
++        ...aboveText,
++        ...onLine.slice(codeIdx + 1, invoiceIdx).map(m => m.text), // name words that sit on the anchor line
++        ...belowText,
++        ...onLine.slice(invoiceIdx).map(m => m.text),
++      ];
++    }
++    out.push({ y: aY, text: tokens.join(' ').replace(/\s+/g, ' ').trim() });
++  }
++
++  // Everything outside the row bands (headers, Total row, footers) keeps the legacy per-y grouping
++  const lo = new Map<number, PDFTextItem[]>();
++  for (const it of leftovers) {
++    const key = Math.round(it.y);
++    if (!lo.has(key)) lo.set(key, []);
++    lo.get(key)!.push(it);
++  }
++  for (const [y, its] of lo.entries()) {
++    out.push({ y, text: its.sort((a, b) => a.x - b.x).map(i => i.text).join(' ').replace(/\s+/g, ' ').trim() });
++  }
++
++  return out.filter(l => l.text).sort((a, b) => b.y - a.y).map(l => l.text);
++}
+diff --git a/src/features/import/parsers/picklistParser.ts b/src/features/import/parsers/picklistParser.ts
+index 6536c34..28db568 100644
+--- a/src/features/import/parsers/picklistParser.ts
++++ b/src/features/import/parsers/picklistParser.ts
+@@ -1,10 +1,11 @@
+ import {
+   extractPDFText, normalizeText, parseNumber, normalizeCode,
+   isProductTableHeader, isTableEndMarker, validateProductRow,
+-  isNonProductLabel, isValidSKU,
++  isNonProductLabel, isValidSKU, rebuildTableRows,
+ } from './helpers';
+ import { getOfficialProductName } from '@/features/products/data/productMaster';
+-import type { ParsedPicklist, ParsedPicklistParty, ParsedPicklistItem, ParsedPicklistLoadItem } from './types';
++import { validateInvoiceTable } from './picklistValidation';
++import type { ParsedPicklist, ParsedPicklistParty, ParsedPicklistItem, ParsedPicklistLoadItem, PicklistValidation } from './types';
+ 
+ /**
+  * Parses Colgate SAP Picklist PDF across all pages.
+@@ -75,103 +76,171 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
+     warnings.push('Picklist number not found in PDF header; generated fallback number.');
+   }
+ 
+-  // 2. Extract Customer Parties & Invoices from Page 3 ("List of invoice with reference")
+-  const partyMap = new Map<string, ParsedPicklistParty>();
+-  let inInvoiceTable = false;
+-
+-  for (const page of pages) {
+-    for (let lineIdx = 0; lineIdx < page.lines.length; lineIdx++) {
+-      const rawLine = page.lines[lineIdx];
+-      let line = normalizeText(rawLine);
+-
+-      if (line.toLowerCase().includes('list of invoice with reference')) {
+-        inInvoiceTable = true;
+-        console.log(`[PICKLIST PARSER] Invoice reference table start detected on page ${page.pageNumber}`);
+-        continue;
+-      }
++  // 2. Extract Customer Parties & Invoices from the "List of invoice with reference" table.
++  //    Runs as a function so it can be applied to (a) the legacy per-y line grouping and
++  //    (b) rows reassembled from their Customer No. anchors (fixes wrapped party names).
++  interface InvoiceTableResult {
++    partyMap: Map<string, ParsedPicklistParty>;
++    rowNets: number[];
++    lastSrNo: number | null;
++    printedTotals: number[];
++    notes: string[];
++  }
+ 
+-      if (inInvoiceTable) {
+-        // Table end check
+-        if (/^grand\s*total/i.test(line) || /^total\s*value/i.test(line)) {
+-          console.log(`[PICKLIST PARSER] Invoice reference table end detected on page ${page.pageNumber}: "${line}"`);
+-          inInvoiceTable = false;
++  const parseInvoiceTable = (sourcePages: { pageNumber: number; lines: string[] }[]): InvoiceTableResult => {
++    const partyMap = new Map<string, ParsedPicklistParty>();
++    let inInvoiceTable = false;
++    const notes: string[] = [];
++
++    // Cross-check trackers (see picklistValidation.ts): every distinct invoice row, the highest Sr No,
++    // and the "Total:" row(s) printed under the table.
++    const rowNetByInvoice = new Map<string, number>();
++    const partyFirstInvoice = new Map<string, string>();
++    const printedTotals: number[] = [];
++    let lastSrNo: number | null = null;
++
++      for (const page of sourcePages) {
++      for (let lineIdx = 0; lineIdx < page.lines.length; lineIdx++) {
++        const rawLine = page.lines[lineIdx];
++        let line = normalizeText(rawLine);
++
++        if (line.toLowerCase().includes('list of invoice with reference')) {
++          inInvoiceTable = true;
++          console.log(`[PICKLIST PARSER] Invoice reference table start detected on page ${page.pageNumber}`);
+           continue;
+         }
+ 
+-        // Multiline customer row joiner:
+-        // If line starts with "SrNo S... C...", but invoice number & totals wrapped onto next line (e.g. wrapped "(WALZADE) A37A506295...")
+-        if (
+-          /^\d{1,3}\s+[A-Z0-9]{6,14}\s+[A-Z0-9]{6,14}/.test(line) &&
+-          !/[A-Z0-9]{6,15}\s+[\d\s.-]+$/.test(line) &&
+-          lineIdx + 1 < page.lines.length
+-        ) {
+-          const nextLine = normalizeText(page.lines[lineIdx + 1]);
+-          if (/[A-Z0-9]{6,15}\s+[\d\s.-]+$/.test(nextLine) || /^\(/.test(nextLine)) {
+-            line = `${line} ${nextLine}`;
+-            lineIdx++; // skip joined next line
++        if (inInvoiceTable) {
++          // Table end check
++          if (/^grand\s*total/i.test(line) || /^total\s*value/i.test(line)) {
++            console.log(`[PICKLIST PARSER] Invoice reference table end detected on page ${page.pageNumber}: "${line}"`);
++            inInvoiceTable = false;
++            continue;
+           }
+-        }
+ 
+-        // Match invoice table row:
+-        // Pattern 1: SrNo + ShipTo (S...) + CustomerCode (C...) + Party Name + InvoiceNo (A37...) + numeric values...
+-        // e.g. "1 S000022228 C000727249 RAJESH KIRANA A37A506290 1542.85 -24.20 0.00 75.94 1594.59 0.00 0.00 1595.00"
+-        let custCode = '';
+-        let custName = '';
+-        let invoiceNo = '';
+-        let netPayable = 0;
+-
+-        const invRowMatch = line.match(/^(\d{1,3})\s+([A-Z0-9]{6,14})\s+([A-Z0-9]{6,14})\s+(.+?)\s+([A-Z0-9]{6,15})\s+([\d\s.-]+)$/);
+-        if (invRowMatch) {
+-          custCode = normalizeCode(invRowMatch[3]);
+-          custName = invRowMatch[4].trim();
+-          invoiceNo = invRowMatch[5];
+-          const numTokens = invRowMatch[6].trim().match(/-?[\d]+(?:\.[\d]+)?/g) || [];
+-          netPayable = numTokens.length > 0 ? parseNumber(numTokens[numTokens.length - 1]) : 0;
+-        } else {
+-          // Pattern 2: SrNo + [Optional SalesRep S...] + CustomerCode (C...) + Party Name + InvoiceNo + numbers
+-          const invRowMatch2 = line.match(/^(\d{1,3})\s+(?:[A-Z0-9]{6,14}\s+)?([C][A-Z0-9]{6,12})\s+(.+?)\s+([A-Z0-9]{6,15})\s+([\d\s.-]+)$/i);
+-          if (invRowMatch2) {
+-            custCode = normalizeCode(invRowMatch2[2]);
+-            custName = invRowMatch2[3].trim();
+-            invoiceNo = invRowMatch2[4];
+-            const numTokens = invRowMatch2[5].trim().match(/-?[\d]+(?:\.[\d]+)?/g) || [];
+-            netPayable = numTokens.length > 0 ? parseNumber(numTokens[numTokens.length - 1]) : 0;
++          // Printed "Total:" row under the invoice table. The last number on it is the Net Payable total.
++          if (/^total\s*:/i.test(line)) {
++            const nums = line.replace(/^total\s*:/i, '').replace(/-\s+(?=\d)/g, '-').match(/-?\d+(?:\.\d+)?/g);
++            if (nums && nums.length > 0) printedTotals.push(parseNumber(nums[nums.length - 1]));
++            continue;
+           }
+-        }
+ 
+-        // Clean any leading Customer Code that got stuck in custName
+-        if (/^[CS]\d{6,12}\s+/i.test(custName)) {
+-          const parts = custName.split(/\s+/);
+-          const realCode = normalizeCode(parts[0]);
+-          const realName = parts.slice(1).join(' ').trim();
+-          if (realName) {
+-            custCode = realCode;
+-            custName = realName;
++          // Multiline customer row joiner:
++          // If line starts with "SrNo S... C...", but invoice number & totals wrapped onto next line (e.g. wrapped "(WALZADE) A37A506295...")
++          if (
++            /^\d{1,3}\s+[A-Z0-9]{6,14}\s+[A-Z0-9]{6,14}/.test(line) &&
++            !/[A-Z0-9]{6,15}\s+[\d\s.-]+$/.test(line) &&
++            lineIdx + 1 < page.lines.length
++          ) {
++            const nextLine = normalizeText(page.lines[lineIdx + 1]);
++            if (/[A-Z0-9]{6,15}\s+[\d\s.-]+$/.test(nextLine) || /^\(/.test(nextLine)) {
++              line = `${line} ${nextLine}`;
++              lineIdx++; // skip joined next line
++            }
+           }
+-        }
+ 
+-        // Ensure party is recorded with canonical party name (never a customer code)
+-        if (custCode && custName && !custName.toLowerCase().includes('total') && !/^[CS]0*\d+$/i.test(custName)) {
+-          if (!partyMap.has(custCode)) {
+-            partyMap.set(custCode, {
+-              partyCode: custCode,
+-              partyName: custName,
+-              items: [],
+-              totalAmount: netPayable,
+-            });
+-            console.log(`[PICKLIST PARSER] Extracted Party: ${custCode} - "${custName}" (Invoice ${invoiceNo}, Net â‚¹${netPayable})`);
++          // Match invoice table row:
++          // Pattern 1: SrNo + ShipTo (S...) + CustomerCode (C...) + Party Name + InvoiceNo (A37...) + numeric values...
++          // e.g. "1 S000022228 C000727249 RAJESH KIRANA A37A506290 1542.85 -24.20 0.00 75.94 1594.59 0.00 0.00 1595.00"
++          let custCode = '';
++          let custName = '';
++          let invoiceNo = '';
++          let netPayable = 0;
++          let srNo = 0;
++
++          const invRowMatch = line.match(/^(\d{1,3})\s+([A-Z0-9]{6,14})\s+([A-Z0-9]{6,14})\s+(.+?)\s+([A-Z0-9]{6,15})\s+([\d\s.-]+)$/);
++          if (invRowMatch) {
++            srNo = parseInt(invRowMatch[1], 10);
++            custCode = normalizeCode(invRowMatch[3]);
++            custName = invRowMatch[4].trim();
++            invoiceNo = invRowMatch[5];
++            const numTokens = invRowMatch[6].trim().match(/-?[\d]+(?:\.[\d]+)?/g) || [];
++            netPayable = numTokens.length > 0 ? parseNumber(numTokens[numTokens.length - 1]) : 0;
+           } else {
+-            const party = partyMap.get(custCode)!;
+-            if (netPayable > 0) party.totalAmount = netPayable;
+-            if (custName && (!party.partyName || /^[CS]0*\d+$/i.test(party.partyName))) {
+-              party.partyName = custName;
++            // Pattern 2: SrNo + [Optional SalesRep S...] + CustomerCode (C...) + Party Name + InvoiceNo + numbers
++            const invRowMatch2 = line.match(/^(\d{1,3})\s+(?:[A-Z0-9]{6,14}\s+)?([C][A-Z0-9]{6,12})\s+(.+?)\s+([A-Z0-9]{6,15})\s+([\d\s.-]+)$/i);
++            if (invRowMatch2) {
++              srNo = parseInt(invRowMatch2[1], 10);
++              custCode = normalizeCode(invRowMatch2[2]);
++              custName = invRowMatch2[3].trim();
++              invoiceNo = invRowMatch2[4];
++              const numTokens = invRowMatch2[5].trim().match(/-?[\d]+(?:\.[\d]+)?/g) || [];
++              netPayable = numTokens.length > 0 ? parseNumber(numTokens[numTokens.length - 1]) : 0;
++            }
++          }
++
++          // Clean any leading Customer Code that got stuck in custName
++          if (/^[CS]\d{6,12}\s+/i.test(custName)) {
++            const parts = custName.split(/\s+/);
++            const realCode = normalizeCode(parts[0]);
++            const realName = parts.slice(1).join(' ').trim();
++            if (realName) {
++              custCode = realCode;
++              custName = realName;
++            }
++          }
++
++          // Ensure party is recorded with canonical party name (never a customer code)
++          if (custCode && custName && !custName.toLowerCase().includes('total') && !/^[CS]0*\d+$/i.test(custName)) {
++            if (invoiceNo) rowNetByInvoice.set(invoiceNo.toUpperCase(), netPayable);
++            if (srNo > 0) lastSrNo = Math.max(lastSrNo ?? 0, srNo);
++
++            if (!partyMap.has(custCode)) {
++              partyFirstInvoice.set(custCode, invoiceNo.toUpperCase());
++              partyMap.set(custCode, {
++                partyCode: custCode,
++                partyName: custName,
++                items: [],
++                totalAmount: netPayable,
++              });
++              console.log(`[PICKLIST PARSER] Extracted Party: ${custCode} - "${custName}" (Invoice ${invoiceNo}, Net â‚¹${netPayable})`);
++            } else {
++              const party = partyMap.get(custCode)!;
++              if (invoiceNo && invoiceNo.toUpperCase() !== partyFirstInvoice.get(custCode)) {
++                notes.push(
++                  `Customer ${custCode} (${custName}) appears on more than one invoice; the party total keeps only the last invoice amount (\u20B9${netPayable}).`
++                );
++              }
++              if (netPayable > 0) party.totalAmount = netPayable;
++              if (custName && (!party.partyName || /^[CS]0*\d+$/i.test(party.partyName))) {
++                party.partyName = custName;
++              }
+             }
+           }
+         }
+       }
+     }
++
++    return { partyMap, rowNets: Array.from(rowNetByInvoice.values()), lastSrNo, printedTotals, notes };
++  };
++
++  // Pass 1: legacy grouping (unchanged behaviour for single-line rows)
++  const rank = (v: PicklistValidation) => (v.status === 'verified' ? 2 : v.status === 'unverified' ? 1 : 0);
++  let invoiceTable = parseInvoiceTable(pages);
++  let validation = validateInvoiceTable(invoiceTable);
++
++  // Pass 2: table-aware reassembly. Kept only if it validates at least as well as pass 1
++  // (on a tie it wins, because it keeps wrapped party names whole, e.g. "SAPTSHRUNGI GENERAL STORES").
++  try {
++    const rebuiltPages = pages.map(pg => ({ pageNumber: pg.pageNumber, lines: rebuildTableRows(pg) }));
++    const rebuiltTable = parseInvoiceTable(rebuiltPages);
++    const rebuiltValidation = validateInvoiceTable(rebuiltTable);
++    if (rank(rebuiltValidation) >= rank(validation) && rebuiltTable.partyMap.size >= invoiceTable.partyMap.size) {
++      if (rebuiltTable.partyMap.size !== invoiceTable.partyMap.size || rank(rebuiltValidation) > rank(validation)) {
++        warnings.push(
++          `Invoice table was reassembled row-by-row (${invoiceTable.partyMap.size} -> ${rebuiltTable.partyMap.size} parties) because the standard text grouping split wrapped rows.`
++        );
++      }
++      invoiceTable = rebuiltTable;
++      validation = rebuiltValidation;
++    }
++  } catch (err) {
++    console.warn('[PICKLIST PARSER] Table-aware row reassembly failed; using standard grouping.', err);
+   }
+ 
++  const partyMap = invoiceTable.partyMap;
++  warnings.push(...invoiceTable.notes);
++
+   // 3. Extract aggregate Product Picking List with table-boundary detection
+   const allItems: ParsedPicklistItem[] = [];
+   const rejectedRows: string[] = [];
+@@ -392,6 +461,9 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
+     warnings.push('No valid product rows found in the picklist product table. Check the PDF structure and console debug output.');
+   }
+ 
++  validation.issues.forEach(issue => warnings.push(`Invoice table check: ${issue}`));
++  console.log(`[PICKLIST PARSER] Invoice table check: ${validation.status} (${validation.rowCount} rows, parsed \u20B9${validation.parsedTotal}, printed ${validation.printedTotal ?? 'n/a'})`);
++
+   const parties = Array.from(partyMap.values());
+   const calculatedTotal = totalValueFromHeader > 0 ? totalValueFromHeader : parties.reduce((sum, p) => sum + p.totalAmount, 0);
+ 
+@@ -430,5 +502,6 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
+     pageCount,
+     rawText: fullText,
+     warnings,
++    validation,
+   };
+ }
+diff --git a/src/features/import/parsers/picklistValidation.ts b/src/features/import/parsers/picklistValidation.ts
+new file mode 100644
+index 0000000..600bbdf
+--- /dev/null
++++ b/src/features/import/parsers/picklistValidation.ts
+@@ -0,0 +1,67 @@
++import type { PicklistValidation } from './types';
++
++/**
++ * SAP rounds Net Payable per invoice and prints the Total row as the sum of those rounded values,
++ * so a correctly parsed page should match to the rupee. 1.00 leaves room for float noise only.
++ */
++export const TOTAL_TOLERANCE = 1.0;
++
++const round2 = (n: number) => Math.round(n * 100) / 100;
++const fmt = (n: number) => n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
++
++export interface InvoiceTableCheckInput {
++  /** Net Payable of every distinct invoice row that was parsed */
++  rowNets: number[];
++  /** Highest "Sr No" seen on a parsed row (rows are numbered 1..N) */
++  lastSrNo: number | null;
++  /** Every "Total:" row found in the invoice table (one per page, or a single grand total) */
++  printedTotals: number[];
++}
++
++/**
++ * Pure cross-check of the parsed invoice table. Layout-agnostic: it does not care HOW a row was
++ * lost (wrapped name, split line, misread digit) - only that the numbers no longer add up.
++ */
++export function validateInvoiceTable(input: InvoiceTableCheckInput): PicklistValidation {
++  const { rowNets, lastSrNo, printedTotals } = input;
++  const rowCount = rowNets.length;
++  const parsedTotal = round2(rowNets.reduce((a, b) => a + b, 0));
++  const issues: string[] = [];
++
++  const printedTotal = printedTotals.length ? printedTotals[printedTotals.length - 1] : null;
++  const printedSum = printedTotals.length > 1 ? round2(printedTotals.reduce((a, b) => a + b, 0)) : null;
++
++  if (rowCount === 0) {
++    issues.push('No invoice rows were found in the "List of invoice with reference" table.');
++  }
++
++  // Accept either a single grand total, or per-page sub-totals that add up to the parsed sum.
++  let totalOk: boolean | null = null;
++  if (printedTotal !== null && rowCount > 0) {
++    totalOk =
++      Math.abs(parsedTotal - printedTotal) <= TOTAL_TOLERANCE ||
++      (printedSum !== null && Math.abs(parsedTotal - printedSum) <= TOTAL_TOLERANCE);
++    if (!totalOk) {
++      const diff = round2(parsedTotal - printedTotal);
++      issues.push(
++        `The ${rowCount} parsed rows add up to \u20B9${fmt(parsedTotal)} but the printed Total row says ` +
++        `\u20B9${fmt(printedTotal)} (difference \u20B9${fmt(diff)}). A row may be missing, split across lines, or misread.`
++      );
++    }
++  } else if (printedTotal === null && rowCount > 0) {
++    issues.push('The printed Total row was not found, so the Net Payable sum could not be verified.');
++  }
++
++  let rowsOk = true;
++  if (lastSrNo !== null && lastSrNo !== rowCount) {
++    rowsOk = false;
++    issues.push(`The last serial number is ${lastSrNo} but ${rowCount} invoice rows were parsed.`);
++  }
++
++  let status: PicklistValidation['status'];
++  if (rowCount === 0 || totalOk === false || !rowsOk) status = 'mismatch';
++  else if (totalOk === null) status = 'unverified';
++  else status = 'verified';
++
++  return { status, parsedTotal, printedTotal, rowCount, expectedRows: lastSrNo, issues };
++}
+diff --git a/src/features/import/parsers/types.ts b/src/features/import/parsers/types.ts
+index 793d05a..6f82feb 100644
+--- a/src/features/import/parsers/types.ts
++++ b/src/features/import/parsers/types.ts
+@@ -23,6 +23,21 @@ export interface ParsedPicklistLoadItem {
+   quantity: number;
+ }
+ 
++/**
++ * Result of cross-checking the parsed invoice table against the totals printed on the SAP page.
++ *  - verified:   row Net Payable sum matches the printed Total row and no serial numbers are missing
++ *  - mismatch:   sum differs, rows are missing, or no rows were found -> import should be blocked until acknowledged
++ *  - unverified: nothing contradicts the data, but no printed Total row was found to compare against
++ */
++export interface PicklistValidation {
++  status: 'verified' | 'mismatch' | 'unverified';
++  parsedTotal: number;
++  printedTotal: number | null;
++  rowCount: number;
++  expectedRows: number | null;
++  issues: string[];
++}
++
+ export interface ParsedPicklist {
+   picklistNumber: string;
+   date: string;
+@@ -36,6 +51,7 @@ export interface ParsedPicklist {
+   pageCount: number;
+   rawText: string;
+   warnings: string[];
++  validation?: PicklistValidation;
+ }
+ 
+ export interface ParsedInvoiceItem {
+diff --git a/tests/fixtures/picklist/expected.json b/tests/fixtures/picklist/expected.json
+new file mode 100644
+index 0000000..da2cc4e
+--- /dev/null
++++ b/tests/fixtures/picklist/expected.json
+@@ -0,0 +1,122 @@
++[
++ {
++  "name": "MATOSHREE KIRANA",
++  "amount": 365,
++  "invoice": "A375513557"
++ },
++ {
++  "name": "DEEPAK KIRANA",
++  "amount": 2254,
++  "invoice": "A375513558"
++ },
++ {
++  "name": "SWAMI SAMARTH KIRANA",
++  "amount": 3729,
++  "invoice": "A375513559"
++ },
++ {
++  "name": "ANIRUDDHA KIRANA",
++  "amount": 890,
++  "invoice": "A375513560"
++ },
++ {
++  "name": "SHIVBHANDAR KIRANA",
++  "amount": 4132,
++  "invoice": "A375513561"
++ },
++ {
++  "name": "MAULI GENERAL (KAKA)",
++  "amount": 209,
++  "invoice": "A375513562"
++ },
++ {
++  "name": "KHANDESHWAR KIRANA",
++  "amount": 209,
++  "invoice": "A375513563"
++ },
++ {
++  "name": "VAIBHAV KIRANA",
++  "amount": 209,
++  "invoice": "A375513564"
++ },
++ {
++  "name": "SHUBHAM GENERAL",
++  "amount": 2739,
++  "invoice": "A375513565"
++ },
++ {
++  "name": "GANESH MEDICAL",
++  "amount": 1235,
++  "invoice": "A375513566"
++ },
++ {
++  "name": "MAULI KIRANA",
++  "amount": 180,
++  "invoice": "A375513567"
++ },
++ {
++  "name": "SUDARSHAN KIRANA",
++  "amount": 5454,
++  "invoice": "A375513568"
++ },
++ {
++  "name": "RAVINDRA KIRANA",
++  "amount": 180,
++  "invoice": "A375513569"
++ },
++ {
++  "name": "RAJENDRA KIRANA",
++  "amount": 180,
++  "invoice": "A375513570"
++ },
++ {
++  "name": "SAISHRDHA KIRANA",
++  "amount": 180,
++  "invoice": "A375513571"
++ },
++ {
++  "name": "SAPTSHRUNGI GENERAL STORES",
++  "amount": 180,
++  "invoice": "A375513572"
++ },
++ {
++  "name": "CHOTHVE KIRANA",
++  "amount": 6607,
++  "invoice": "A375513573"
++ },
++ {
++  "name": "ARIHANT MEDICAL",
++  "amount": 608,
++  "invoice": "A375513574"
++ },
++ {
++  "name": "GURUMAULI KIRANA",
++  "amount": 1265,
++  "invoice": "A375513575"
++ },
++ {
++  "name": "GANESH KIRANA [ BHAGWAT ]",
++  "amount": 624,
++  "invoice": "A375513576"
++ },
++ {
++  "name": "TRIMURTI KIRANA",
++  "amount": 3847,
++  "invoice": "A375513577"
++ },
++ {
++  "name": "OM SAI MEDICAL",
++  "amount": 1219,
++  "invoice": "A375513578"
++ },
++ {
++  "name": "ROSHANI KIRANA",
++  "amount": 4561,
++  "invoice": "A375513579"
++ },
++ {
++  "name": "SWAMI SAMARTH MEDICAL",
++  "amount": 2313,
++  "invoice": "A375513580"
++ }
++]
+\ No newline at end of file
+diff --git a/tests/fixtures/picklist/make_fixtures.py b/tests/fixtures/picklist/make_fixtures.py
+new file mode 100644
+index 0000000..aac63e9
+--- /dev/null
++++ b/tests/fixtures/picklist/make_fixtures.py
+@@ -0,0 +1,62 @@
++import sys
++from reportlab.lib.pagesizes import A4, landscape
++from reportlab.pdfgen import canvas
++
++rows = [
++(1,"C000727781","MATOSHREE KIRANA","A375513557",363.64,-15.59,17.40,365.45,365),
++(2,"C000727633","DEEPAK KIRANA","A375513558",2203.93,-57.26,107.30,2253.97,2254),
++(3,"C000727802","SWAMI SAMARTH KIRANA","A375513559",3634.63,-83.63,177.56,3728.56,3729),
++(4,"C001697169","ANIRUDDHA KIRANA","A375513560",891.78,-43.72,42.42,890.48,890),
++(5,"C000727789","SHIVBHANDAR KIRANA","A375513561",3980.95,-45.32,196.78,4132.41,4132),
++(6,"C000727928","MAULI GENERAL (KAKA)","A375513562",207.79,-8.31,9.98,209.46,209),
++(7,"C000727778","KHANDESHWAR KIRANA","A375513563",207.79,-8.31,9.98,209.46,209),
++(8,"C000727782","VAIBHAV KIRANA","A375513564",207.79,-8.31,9.98,209.46,209),
++(9,"C000727927","SHUBHAM GENERAL","A375513565",2661.15,-52.47,130.42,2739.10,2739),
++(10,"C000727234","GANESH MEDICAL","A375513566",1184.42,-7.80,58.82,1235.44,1235),
++(11,"C000727792","MAULI KIRANA","A375513567",190.48,-19.05,8.58,180.01,180),
++(12,"C000727626","SUDARSHAN KIRANA","A375513568",5316.02,-121.73,259.72,5454.01,5454),
++(13,"C000727919","RAVINDRA KIRANA","A375513569",190.48,-19.05,8.58,180.01,180),
++(14,"C000727798","RAJENDRA KIRANA","A375513570",190.48,-19.05,8.58,180.01,180),
++(15,"C000727918","SAISHRDHA KIRANA","A375513571",190.48,-19.05,8.58,180.01,180),
++(16,"C000727916",["SAPTSHRUNGI GENERAL","STORES"],"A375513572",190.48,-19.05,8.58,180.01,180),
++(17,"C000728073","CHOTHVE KIRANA","A375513573",6443.29,-151.34,314.58,6606.53,6607),
++(18,"C000727630","ARIHANT MEDICAL","A375513574",597.40,-18.44,28.94,607.90,608),
++(19,"C000727226","GURUMAULI KIRANA","A375513575",1246.76,-41.56,60.26,1265.46,1265),
++(20,"C000728072",["GANESH KIRANA","[ BHAGWAT ]"],"A375513576",623.38,-29.08,29.72,624.02,624),
++(21,"C000727248","TRIMURTI KIRANA","A375513577",3693.52,-29.60,183.20,3847.12,3847),
++(22,"C000727201","OM SAI MEDICAL","A375513578",1195.67,-35.10,58.04,1218.61,1219),
++(23,"C000727507","ROSHANI KIRANA","A375513579",4399.68,-55.42,217.20,4561.46,4561),
++(24,"C000727445","SWAMI SAMARTH MEDICAL","A375513580",2242.86,-40.52,110.16,2312.50,2313),
++]
++variant = sys.argv[1]   # A = every cell on the same baseline; B = wrapped names centred around the other cells (as in the photo)
++c = canvas.Canvas(f"picklist_{variant}.pdf", pagesize=landscape(A4))
++W,H = landscape(A4)
++c.setFont("Helvetica", 7)
++c.drawString(300, H-30, "SANGHAVI TRADERS"); c.drawString(290, H-42, "Picking List - Original")
++c.drawString(30, H-42, "Page 2 of 2"); c.drawString(600, H-36, "Billing Date: 18.12.2025")
++c.drawString(30, H-70, "List of invoice with reference")
++X = dict(sr=30, rep=48, cust=108, name=170, inv=300, gross=355, scheme=392, stock=428, tax=458, net=494, nps=535, ret=565, pay=605)
++hdr = H-95
++c.drawString(X['sr'],hdr,"Sr No."); c.drawString(X['rep'],hdr,"SalesRep"); c.drawString(X['cust'],hdr,"Customer No."); c.drawString(X['name'],hdr,"Name")
++c.drawString(X['inv'],hdr,"Invoice No."); c.drawString(X['gross'],hdr,"Gross Value"); c.drawString(X['net'],hdr,"Net Amnt."); c.drawString(X['pay'],hdr,"Net Payable")
++y = hdr - 20
++pitch = 17
++for sr,cust,name,inv,gross,scheme,tax,netamt,pay in rows:
++    cells = [(X['sr'],str(sr)),(X['rep'],"S000002880"),(X['cust'],cust),(X['inv'],inv),(X['gross'],f"{gross:.2f}"),
++             (X['scheme'],f"{scheme:.2f}"),(X['stock'],"0.00"),(X['tax'],f"{tax:.2f}"),(X['net'],f"{netamt:.2f}"),
++             (X['nps'],"0.00"),(X['ret'],"0.00"),(X['pay'],f"{pay:.2f}")]
++    for x,t in cells: c.drawString(x, y, t)
++    if isinstance(name, list) and variant == "C":
++        c.drawString(X['name'], y, " ".join(name))
++    elif isinstance(name, list):
++        if variant == "A":
++            c.drawString(X['name'], y, name[0]); c.drawString(X['name'], y-8, name[1])
++        else:
++            c.drawString(X['name'], y+4, name[0]); c.drawString(X['name'], y-4, name[1])
++    else:
++        c.drawString(X['name'], y, name)
++    y -= pitch
++c.drawString(X['inv'], y, "Total:"); c.drawString(X['gross'], y, "42254.85"); c.drawString(X['scheme'], y, "- 948.76"); c.drawString(X['stock'], y, "0.00")
++c.drawString(X['tax'], y, "2065.36"); c.drawString(X['net'], y, "43371.45"); c.drawString(X['nps'], y, "0.00"); c.drawString(X['ret'], y, "0.00"); c.drawString(X['pay'], y, "43369.00")
++c.drawString(30, y-14, "Pick List Number : W037P4515 SalesRep : BALU MURTADAK Route: VAN KOTUL - 1,VAN KOTUL - 2")
++c.save()
+diff --git a/tests/fixtures/picklist/single_line.pdf b/tests/fixtures/picklist/single_line.pdf
+new file mode 100644
+index 0000000..edd60df
+--- /dev/null
++++ b/tests/fixtures/picklist/single_line.pdf
+@@ -0,0 +1,68 @@
++%PDF-1.3
++%“Œ‹ž ReportLab Generated PDF document (opensource)
++1 0 obj
++<<
++/F1 2 0 R
++>>
++endobj
++2 0 obj
++<<
++/BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /F1 /Subtype /Type1 /Type /Font
++>>
++endobj
++3 0 obj
++<<
++/Contents 7 0 R /MediaBox [ 0 0 841.8898 595.2756 ] /Parent 6 0 R /Resources <<
++/Font 1 0 R /ProcSet [ /PDF /Text /ImageB /ImageC /ImageI ]
++>> /Rotate 0 /Trans <<
++
++>> 
++  /Type /Page
++>>
++endobj
++4 0 obj
++<<
++/PageMode /UseNone /Pages 6 0 R /Type /Catalog
++>>
++endobj
++5 0 obj
++<<
++/Author (anonymous) /CreationDate (D:20261105073022+00'00') /Creator (anonymous) /Keywords () /ModDate (D:20261105073022+00'00') /Producer (ReportLab PDF Library - \(opensource\)) 
++  /Subject (unspecified) /Title (untitled) /Trapped /False
++>>
++endobj
++6 0 obj
++<<
++/Count 1 /Kids [ 3 0 R ] /Type /Pages
++>>
++endobj
++7 0 obj
++<<
++/Filter [ /ASCII85Decode /FlateDecode ] /Length 3020
++>>
++stream
++Gat%g>BAQ?&V]-:=3T]B.\'ma\G-Lg)3L%LWBa:/f\He8Mft?KP*4n%o'_2K95li*mceu>Y$0Cji"5L"VK":DWYk^kl/0et8tGY?07Pk%=Ohmu`bVdS9==&7HMb@4+4p!\o6(+8'Io>5gFAGfIo&Aug?n^I^"oX$CR;)>pP\>:U&$uJb%rku"o"eYk3hh*miK6DbIa*B[8>K$G@0e[&,3!&h6ctHor+s<qP*?@JhjnGc&[ag]DMJM]&hoDpd(<O)lmga"+<?@^1/oYSF,b7hbSHgO6SrRYCBX"a"PKrj5];II>jm#fBHFTTCcj"Y:&&ArUH^Grp-rF'GL;_D_J:i%nGabVOG$J*Zdl0'C"ZH99TU)+lJ7LkGOX_FaLXu7\%@TIU_L8WnN6K=5jX"&a&qZ_g`2Hgs]?^f:]p@(EU\A7JpZ]\tC]>.el!E.pH"2EIrEm;*jNJ&Bo+8.f*VK!`qEgH:$Ch/7+^:6UQ6&47QY@K(tcu9VeQ6T$e*Y3ADM\-[o16"f[8cP*&?]*]"1g3;sVRpo<_bGO'.S;AYh*h6o.:-(':?M'i?.AKmdT_&H4IEstmL?j*KAJ3qOuiH.F-4q\%LMbn+l1.4EJL+"H-7AV#['Xg-JrXJCU8PI62,c5,#`72_XkFmLmj_Aqe?=\o`-%M:.$Hbb)_1FV?l@M8Z&HrP3U54XO&VZaAcKgW<$E=oM,K5Kf.*`A-V5C87TLb&1+j6.Q8Tc4LjrtB`P:!"N*ZCUu2"%!iX,Yi@=)HQmZX?q_q[eZU":N@?@)7Eq/5nIWn<X.`(;,9"&naaC_1K6Q\t\>pa;#CB][ITQ/_c-V$s2Z`=m`3+7]`iQ6@6RgU.XPk;'hDQWhpP6W6g?:2r/qn>dmk/@__hI74dj=-n#`0"Ui=^M?=2$N'L7r<s/jG\7Sk=)li4b6p^L_#OOLFTK#:QPa\HpYtdhUYr?P#OSFEa.@H+4PY@O5RX&;76K>f:gn(Y&mBZ,"=LeXkAPmMmNF`a(:r+)ONMU6M@U`ldMHV_>XAFHgR[K%bG+]2!(U\G9m>.<8kFk5j7Q1`R'>'7tbh=GO&;_#l,>g6)*)K1Rea>(Ll?p!FFmZ%%mH9E$UAaHq)QKh:;+ia*&Lo1B5m7YQk:1Lt.OIVSW2Mm/63Rb&:dK(2.]CTW"f3*8Yh]^e1(+C<R5@2e[D5*4`><NK>4'n5"LD'A_"pY*"_AmN@)9AJ0l8s$(kJEuJHur@a8uOa3M<$'!u-u3JAQIc5fkQ&TOcIReC4O-'GTH5RpjjZc,/O)\/[>!:aUc#(5tm-Pqj'f,9ol]D\QW3"h#Db]4!`LUgA_JLS:SS4#*AD#tg1-f]F/XY$@_2Ko$18(PsQ.1_DV:^`nKPID$_a\p@`[BVoSLP8+ucW"VH#$f7P^NgapEM3AN$i`DYC6Inluami&$61pu#PkW*1e7P)"dSO^o%SfP<_q#"YM<g:cP*nj3aeT6BR0OKVW'5./_kO'3<m/`XN[P"Y?TL>?3Y>6O7!d^/CS!PKSsN,sNib)rj9[5edduG,8_r1UM>%EU:g.WaS4u6l^Vg"a_;+A`/L6oud_sVY!f)t*iH]7a1J=<V@.6f:k=?tO#o1*#k>YV*@6t,B9MBJe$A((1-=bPV-DXrbCNRMuSOh#cKVUL_FO2lFKg#;M>;JYR>stE?dR_jo%h)?\i:kF'gC;ta(97e>^N=j`F<[fdH$nHc-Bph#,?@KcNicsV-m[*_;+R4.$;1+S$N&)l;*kYI.%)n(27((!"iXbo]@egKCrU2JL&jZ>k"$lZ.5WiP.dB2GnJ"`ojqX)KA*Z.HTK(+n&?"Y]Rc+SKc1*'cOEcp['2LCl*)BDd[=;D;Gk*Q[V*f="'Ck/HTm:--T)=Gl]OF3KCd#fP'PD^^iliB61HZhq3M'as&l18sib<"Uis?0?]@j;J_*]%IpEUV;/k7r7;"d:^:7WL.AP^8+<)8[-6Ip3C6#dYg/'c>#1]nH_Rfc8p+TWmQ-D4rd32"W[[l=7Ne:)cD,;nBOfA2>:S/9R&5W!6>clD:<BGIl#]Ip.c32'?B#gLJCL__Ni]cUEL-KIS[KaC4IECPP\&Ei1HlAXor6CuApe:ICLM(b9T`0X/dpmQH+GehZcY-7`qD0Eg]Bac8SKF6rh:n`J\`t[&G'b_r><(q7k$:7*uIu?uDn\Wdd+r$/+@NHsD[C'nN_[]'XD&gcS#s*b],#CU?"DVD>ApM6<dVXa9]fqoXR0mQ@FEigf,+tr]G](&7!>UPY1#Y.$DLJK7lL9oaW*X^9Deu]mo,49qZn1F3I?>rE3:?'BT#M%1,c"u!K[e3Jb7mpJn%67]SMC5aUQuD9O\Q$ZR"a_@d`4bHW*k:9$-uI7Bq9E@=,"SN\FkfLOmU)6L+.6Cph4DOfTU#Q6;$A`+XN=!Uh1B%U;B#Rs,N<><Lp8Ho1s5,I](Ta+=ad@MN2d&[/<$T[q&-;9Uq&T0e#.5E+S'O@"M1MNbhQsr"<4?*2=aXWJB&bfeSL<f=o[4estre\O^haUku7B#8Stkm^p`o^?bC^Psr<JBrLCuRAQa2GGqJ;Sck<AOf"<]@NndU^mHH^nj-$($E=mpOO%eX<)t!9,AA"K'X"Q)NpY3J;0r`c;_f#C.@E"I2=\IH5Xt&)/%'.Oq7`j/EN,duFJKQn<Qp[!:b\@O:r.r%PGFrTn![\MiRU8m?A(R^*j?=L)5PU_1_i5N+j6Q9Ht+IDOdM;''2p[t/5oC$?,q^VfkIH]M.pY;?P5Co7lgrTW8NXa:VC]]R6h)G9MoGY9O[6AX/hXp*N9jmN(tshOXVR<R6je]$;Djr"&mjX1KFbCr_M`%1*r/SVPYCSb7l"AoQ!<2\ggZj6#HYoHFWu?O!YM:oGUNMlrugIKkc!0hPnHp7<3iBOjk/ac&?.%'\df61@/4f66C2<L!hrV;\LIjp;H]2CS6\@pjR_)GPgddO5mSCTKX*n](*T>p&9R/nDRMs\Q?'+Bp\4@lCP`/(NaTUe)0J?J#O4+r#,JUr,&F*rWhJQLQ)~>endstream
++endobj
++xref
++0 8
++0000000000 65535 f 
++0000000061 00000 n 
++0000000092 00000 n 
++0000000199 00000 n 
++0000000402 00000 n 
++0000000470 00000 n 
++0000000731 00000 n 
++0000000790 00000 n 
++trailer
++<<
++/ID 
++[<245e34c2d5ea137cdd1969d89dc66481><245e34c2d5ea137cdd1969d89dc66481>]
++% ReportLab generated PDF document -- digest (opensource)
++
++/Info 5 0 R
++/Root 4 0 R
++/Size 8
++>>
++startxref
++3901
++%%EOF
+diff --git a/tests/fixtures/picklist/wrapped_centered.pdf b/tests/fixtures/picklist/wrapped_centered.pdf
+new file mode 100644
+index 0000000..7fe8a89
+--- /dev/null
++++ b/tests/fixtures/picklist/wrapped_centered.pdf
+@@ -0,0 +1,68 @@
++%PDF-1.3
++%“Œ‹ž ReportLab Generated PDF document (opensource)
++1 0 obj
++<<
++/F1 2 0 R
++>>
++endobj
++2 0 obj
++<<
++/BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /F1 /Subtype /Type1 /Type /Font
++>>
++endobj
++3 0 obj
++<<
++/Contents 7 0 R /MediaBox [ 0 0 841.8898 595.2756 ] /Parent 6 0 R /Resources <<
++/Font 1 0 R /ProcSet [ /PDF /Text /ImageB /ImageC /ImageI ]
++>> /Rotate 0 /Trans <<
++
++>> 
++  /Type /Page
++>>
++endobj
++4 0 obj
++<<
++/PageMode /UseNone /Pages 6 0 R /Type /Catalog
++>>
++endobj
++5 0 obj
++<<
++/Author (anonymous) /CreationDate (D:20261105073021+00'00') /Creator (anonymous) /Keywords () /ModDate (D:20261105073021+00'00') /Producer (ReportLab PDF Library - \(opensource\)) 
++  /Subject (unspecified) /Title (untitled) /Trapped /False
++>>
++endobj
++6 0 obj
++<<
++/Count 1 /Kids [ 3 0 R ] /Type /Pages
++>>
++endobj
++7 0 obj
++<<
++/Filter [ /ASCII85Decode /FlateDecode ] /Length 3034
++>>
++stream
++Gat%g>BAQ?&V]-:=3T]B.\'ma\G-Lg)3L%LW?>#df\He7Mft?KP*4n%o'\@jQKW4:h:(n[?+$c_^`hk#9]KMg<#,Ehq;9L/8tCq+07Pk%=>bP)`bVctF0up9HMb?H+1L`<o6(+8<@ZKagEtEbHr*%7pY4/>J$W#4cnAJ<oe1(XLDp1L.C3;2$gpO<e_TD<hE?<fkBAS_C8!8Pn%RXAhVK?XG15I*YBsj2dhcSV(Y$Q<k^HL$gtgkcdk,KFpE,W6[B\Fd2ULWni&bP7nSEE1s*hQV]N>-DHi:R&hLF3CmiOd_l!m[-\5(@bqkT9gI65j5hX=g+rP+An9f8&_r:]^XoWVt'@%)qAmHk#?HQq:YI;/91/d,F!qY^!VU2Fl;^CfYuSY+Qf^T.:lnWc($?%oiglLr!%J)&LShm]8oO;At[Y,h38[V\H?H;sAgarB(l/THAa2,Q[.RLi0*A.<rA;1Yd=Y!!rr//Bm4d%M\uX.=L=F@CRO+!sn7BMW@&=AB80m>2ocE'`b4:,5^]_II2/&uV?'&mt:kjn3q%Xjl$9kdN\a<"5]I@cBsE6(&!,=RZMom2Q3B/3!X[1-d#G[W8sS%\JQ/l:#BnXVmk+\3LamR]=bq6OI%XZ[YLC@PUk;(RZ_?1c%#Zi-D8oHF[3bok-^fHjuaFM1RJp;6\u<W4!n3bs]C""&[!)P)2NNCZfib&I$^Cererc'GM@>Jl:&S3`)V!U6+KV[\Pqt-$,3*P"@H,'+Z*Z'H6^ArP_63pD<c^Y)?[jd/+B47fj(@6t!i_#aVI%-N7SlJd(UNe\i=\=KnIcN,GS>/TCs5$h&1):!7_>]tbAoHrbUZYR)gr\C-s&S>hZsaAg9WRB!4i(+M-bgWcs,0%YL`W73K8<tU@;!Xd(<5f&%>1W9@u$P#F!h,aXb(:Z!"r#O>\-_d8[iIc:n;,CL?$;+#oP?;InT\(2"!@5BeAkM201F85sVIglOW6i&X2`E,MI_4s%&lu.;G?NGNh-ucT.oc"m<G/;!Um`,\?q%2b&M$gg@l)S1cpk$sGgU7rh2^-EFWN"Xm<$Ak26knMc`DO]$]-:*1_DUO^]B/-(]EcLUJ=nFe^0qhhgRcTchcOJTqQ5T+14McR%T$d&QH!mIBFc\VeT]%!#=$3-)b3;&Lo1]5m=Y"W1^Kt't.=s8nK56-'Mr>VA<:4T_L(_:oipT-c%?6)mI')5XCeD-s1Fjr0TA_'c_au_LVh(/1:Q'`?h1M[K%#+(4a8F$UDfbA>!J]%+Nc.$PX<4oUEAUh%X;g*aB0n-7BPD":G]4*gJK\'-daLW88r=":K#d^Umo8.AU:'fY^NaZ(778huomr<GZ`:/N9i]L;Lk4WJaH79U^g,H!lb$j1aA=Ub:Mj5+3qT^gr.R$L1#U_1FVEXJ7,4C?":S(%Eg":a,/%p#L@0W1\IaBZb[6$>KrB6"t!i2$[ciOC@I,p;HXF8BFP9Uh%o4eBA#Q'NC^ugUQIHMq)k>OX&#aoTr>!O\S</3KftXgmVl9UusV!Sn%*1%=&0#T_(AG2Q<0M47QW"$;+MsKsMXFj>Yqf<m8g[cpHkd-I"Zt/9!Qd'V;5R]WgJM%L0[iEfP5SQr(VGE_`I]#prVjJ;HkC;*f/uems^XBgV*=YspZGd#$77:.T+e7gE<3..#WbfU<sUkTUTbPU<,bG[QWM"2A(6_fb=kMc_hjrMAOqU_@1ebiA<?0VK113+0_DkLb)hN^DaR*/2<7W1]BIUTiXm*$qtRM3:Fd;)8S":f':H2k02T-t\tbDAY'LC6!B[SjGBrWM/a41/Hk"C>LYD3OW8R$&XX'"`\:;U]m?Oh\&^?$^iB12"NQ1_!qQH6iXW\LaN]h?TL#63Y>/:*h%;-j2iALbo7uda4<mG6#i#70@%e([(m@G>N/4d+nHtCAtETM31eKYpRCLA+F"0%iLV;^a5oi>!m2R@bGc.cT^7fNSE`[$:rmqh-n$\LA]8pTOqrR7IS2rJ/7bDadL=XL!XBEcP1s?'Of7+0FMgTRh^`,M3F31G@LHNEYQ=j*Tqcb+'*24[U@kshHKP]EFX1-<$PIuoT_:Q-S4jWSe-cqKVF$?&?mSS"Ojk8p6\mkV<NQAn%5W\n(R[UX1fHC(d-qmHEElk2l^QnB.ao9V3=-GK8YABRLOE0%(KF2"*2$d#F]8o5HBVTC$AfRr-$,i7'GC".+fT=$7iaK#KsYPJ4!kFPH:U:-V$X)WKpLg,O3"P^GD0N]].sghM!9^9ksRcoo8)4CE<@[M!6%@mfXga`DQ(H#U7chk%DD_^:<XN1K$q6)p\uP6YiE+bPBgab1m*o`8Ma7#%kLXUIC^A@U(#3J&>E>h@RiHk<+-QIa/+h'6rCc$.OJUp"grL,0teA90@C%^C.>WFmffT8p#?.UM.'1lDAamkLQ%HkRZX%Ai.uuG!T*s%%]<P6he2^aSZM_;:]75@VZHE4G-uE9O)uQGrB-4OA:%WWS/_N>&p[I7lH\Y0KW%G4#c+m:AcfY*P"/F!`ll\E5K9!nhe4LKc4%j#A-QVnbi$\I$R&K1_rbDeN9+3eU)hN9<;->ck#&rV<7F'1L<:Q/k/kk*#qB%b9G]P]:aeU5eI*27kJ.rb.h:^(1rO!\CVGm?)`p<"hdU1iAg0#WP@g[=*r(N<8:>cWY5:r(ql2pRC?\\=ksS'Bo2InQbQ\;OE'T:Pj\^SQ?(?5NPnL)5+j_/?m)48P.<GSb_p;9&Eek)8gO@7LA>Wncbgai=b7mndQg$e3ELLW`\.Q=@Q\8,rO\Wb-.X5IG;_KdMVGP)j;q)Zt;qQE=rE?(n8*WO5dA_gT0nmP.;b1XsV9/?`15.;A@s)2I&qqqN;aP2-C?iX?9]9t]01lqUX%G5be;d>.\+_!.d6qH9?O:J84]"\`:n;OHqmePV8Bq_oP1hDBni15LZ#/YB_nMfloT=l--r!&i2,Vh<:O75n"mY`cnFnkq\)/8+fKZDIl;Qf5.j%G]mk;l(%o<&nSP"l;^[0:rnFS<Gm!Fqf,[ZSDF1"j,cg^tmDbL'$5G3@i!!~>endstream
++endobj
++xref
++0 8
++0000000000 65535 f 
++0000000061 00000 n 
++0000000092 00000 n 
++0000000199 00000 n 
++0000000402 00000 n 
++0000000470 00000 n 
++0000000731 00000 n 
++0000000790 00000 n 
++trailer
++<<
++/ID 
++[<b855846bc3648b83931ab2efe107a04b><b855846bc3648b83931ab2efe107a04b>]
++% ReportLab generated PDF document -- digest (opensource)
++
++/Info 5 0 R
++/Root 4 0 R
++/Size 8
++>>
++startxref
++3915
++%%EOF
+diff --git a/tests/fixtures/picklist/wrapped_same_baseline.pdf b/tests/fixtures/picklist/wrapped_same_baseline.pdf
+new file mode 100644
+index 0000000..5851ac1
+--- /dev/null
++++ b/tests/fixtures/picklist/wrapped_same_baseline.pdf
+@@ -0,0 +1,68 @@
++%PDF-1.3
++%“Œ‹ž ReportLab Generated PDF document (opensource)
++1 0 obj
++<<
++/F1 2 0 R
++>>
++endobj
++2 0 obj
++<<
++/BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /F1 /Subtype /Type1 /Type /Font
++>>
++endobj
++3 0 obj
++<<
++/Contents 7 0 R /MediaBox [ 0 0 841.8898 595.2756 ] /Parent 6 0 R /Resources <<
++/Font 1 0 R /ProcSet [ /PDF /Text /ImageB /ImageC /ImageI ]
++>> /Rotate 0 /Trans <<
++
++>> 
++  /Type /Page
++>>
++endobj
++4 0 obj
++<<
++/PageMode /UseNone /Pages 6 0 R /Type /Catalog
++>>
++endobj
++5 0 obj
++<<
++/Author (anonymous) /CreationDate (D:20261105073021+00'00') /Creator (anonymous) /Keywords () /ModDate (D:20261105073021+00'00') /Producer (ReportLab PDF Library - \(opensource\)) 
++  /Subject (unspecified) /Title (untitled) /Trapped /False
++>>
++endobj
++6 0 obj
++<<
++/Count 1 /Kids [ 3 0 R ] /Type /Pages
++>>
++endobj
++7 0 obj
++<<
++/Filter [ /ASCII85Decode /FlateDecode ] /Length 3031
++>>
++stream
++Gat%g>BAT>&V]-@/*>5S)&(4'(VPCR%<kNeaTA`s6_"Bb[8Ik5iZb@to'_2KP>F3Bh:%KZWq+_Ti%4$FRE!(YW,hg^UjkTn.!7;D^])J+A(C';)6^^lcII79iU-4tIb__7c.`8(=fP:%D<k#tiBdEeh<drrh9At0ICEDSf0?7n?Y]AZXN\+_=`E9AY3nLRIeWV;S_q,nW^9uThgN1b]Y-O9mH2Bs?Ot;ZV_?160;tVgd!i/X\\#V;Vd%uk*^2"$BOeG%D4o3f_08R"a0XSbrqksJo0N?<me*4;q=*M8I!GR:TT;s9i&X$%h31%*p!$0WH[g;)%t>R#RrTkUq!I29l/BFJ^sk/!]A!S=pIr/HqpOQA>mRt"o_Ib57GZbUIj<7t><fH8GZES;j"#,(WXMQ!ea7j)J%MV^^2H8f+YPs@?'k)BD46X%oVg^..'IJn2oH$^eO0S3X$\T$-*-9gM$dMLFQEgKCU(B'6&1d$Y'/s@e0XWBI@*T#XZ`L$a)YcOBM\Q1JdYHej!5k77Q_G%-uo/6+RqlZ>[D@Foido'qek$55ZM2!+srle'U4H)Jd$'X<R*<a_1DulL&hWA\#%P*FneKA<#;7Z[UP&EiXA[\C<B^A%Ol4>SGc[O(R(5L\O]E9Uku(=#L>a@eZ8B>W]SB:jXU<_9b`hKLk5eK6o?9ACa'3%9LKI+8KnL%YFO2Z7heo=N?cE!-n*@P"f8*!FeD9b6m9a]D+Jdn9'.<0-'K[MAfb-I-oC@a\r3]%mOl)"fOVh(T_BTFNsHMcM84]H,?UgXlgZV1(+a\8X!5iN^k)_aCNN:qCQU+q0"fXj2(dRNpC(-enlb@Z_a^`3iDP$>E2#te+]0PL-E?2D=K'T&m'ckA[G#_*TOP\6?:?F5&L]%@!<ik.Ar6Zt(/-tjh,a^d(:\Nmq-0lbO$l9ViIc:n;,Ec+$;+#sO]X!,T\(2B!_@^T`0AJ7@S.tA9J&B2:n_mdCi<',h/:d93NQHnm]re%]>66/<iFpcX4C0)8NAR^@7@;c,?CbYNm16l5s%tu`'pFAFZX&Fep43U[+-a\eBDg24gXhg/OZ=ddR_m)!XBDP?Zc2:XZBbVepVbFIf8f<46q@oM2&$J^=Nul@tY336r:^OpUQ/dT$!I`#qDrNMGV-@/6#H9K*l?L:dJe".Vq$GQ-;RH8g[8/bq6.r61J*JU"7hb:P)`L115O,JV#Wh:p=>2r0TA_'hgkiiBRMQ(1_uJiZ(ckRfNjg1I,B\)5(LU&l:>t!buV("U^-*]'[#mh.0sb*aB0n-7BPD":M(QO%Ph_R?7e&W],eh_#di#hq]uW'N,`UlsZilfZq]RE.V!J9"$b#Q>>)e6Xeu+e3tQR-;?l[4KqAMESp+QUb:Mj5+3p)_dnIU$L1#U_1FVEXJ7,4EopnaMYIo6W/u/NG]Gn[<)?lMRe!&;K%^W3:`:6Hc+s]8AD"Jd4`NUt;DJml.@E"9[ICsU"kBO,DHuh``Hnrja:VukqFdaL81,V(*(eI\DTst-ddr>fc`qWTL-,KJ:jP>)2Q<0M47f$e$;)73KsM(6jEJ7$/X`(kTnUFK9U^30=Q"-R-p3QmH"P1)/I[*mj;dD00VO*mjIAiC,>>%DJr*(E;*f/udU\:tdY-,(Yt!>=d#$77:.T+e9*\`I:tW+8Yr+n5cp]3P.#gV8n\?9$#CaGQqWkCJcXKnloTtTaO\UR0]o:9A_h:pd@)@eXca!/e*/2>A3=:U!:dHNp7q'0#3D*s.&LEVfU)"M(TV/g`DRR/WT?T>Igb<."e/[^@4G@sp;bc'Q-(_u9e@]BkF)4"[',5))$KBPT8M`IP^H%lr((sCuC#Wi8J`@&oqsKfYLaN]h?TL#63Y>/:)4J$hj2iALc"eX_a4>;o6#i2<0@%e(1rC!tS)[(P+n6hA-Cttg31eKYGMDFX06db4iLV;^a5oi>!m2R@bGc.#T^7fNSE`ZY:rmqm-n*@BA]8pTP%K52IWIcr/0pm!dKJ(:!XBDXo'U60M;%Dn[sW:Z.LjT)L<G$?CuL9PQ68FMFL7'M+ooeT[,.$Hn!jA/O$r;E5m.`7<8NZF-PM1XF^]mL<9TGU/B-j7OuhWK#a+;MXE5T!@A6T\,#KbP-44B,C*#`!Ngn4#F-GE\AQf0r-_Wjf#umj2g/g^c;<?$D";MTRUOpk@S)bbl86hO:b`*fE8B`<4UpeZ&FkDg)UlC#[13'8>6Ng"0NBk`>1b;FI7/H:q=#a`s.oX?=R#]g]:'=P0N7]]u2kYa/-miEDeuc,t9cZD1"kA;co_'Xo1S5ft8un-3rtgO/NoStlk*_4U6paKm9h6iuYY7@Ul+Z&51+X*S126!/*U,sgKgipD/q$D9M@(]/R"uat<7Yd(oNk'n`!pJ2N,3.`1JFM.`s5^&_k,*-&lLIq#q;9!+gnPi&J^T44,6b7n_fGun*4H4SUTi.oa_s+%q8U5-h9eU!miS6GtYU/jikgL+HsmA!`ud)#:;i-l:<&*>qclS`K<9GRV$@9RI/&IEoUq0jjo8SR>]"V9UZf'G[M\JlCm*Am/%qjX')gIR>/l`T?02FG__0fLItCr,KW'Y\L'WH$]JeP-6ER`W1^_@JU@rtTX*Qb*_F9%b](fCEbrc+OP712R$*k.9Za)eWL4"j@5Lkh?E!1-S+"'`&A;7.Pt*kI;WT[!%jeQu!>S:!0r[8bn?*e0*c@g-l66@W,D)JScQIoo@(\Sajsah$</,>+A1eKn12134iIPPIWr(!7TI2fq2/00$m@T_u:?I[6_A"JEA'._'01Da7_)kTF)'W#3HHc=+VP?ZH@[tiFKebE;`&pshC.tVKoPe=J>B\$O^t^4C>stQCd`BqnK4C=dj,RH1a@o[3W\(.iSmH@(5L?0^`'1jIe1c6BOM"DlDohgd31rgf%k*UpEkLLRb_T`_cIIYt6Vlnj%]N8CLNIF.U=Z"3mVE!TnR^ZDh\=pqHhd!tX?NRYV5peI0L<Ce/3A<*d[fi,Cj`foGGb57Dt.DrS+n9)EnI"b6CFJ)s2!TYqVcoQ8s]n~>endstream
++endobj
++xref
++0 8
++0000000000 65535 f 
++0000000061 00000 n 
++0000000092 00000 n 
++0000000199 00000 n 
++0000000402 00000 n 
++0000000470 00000 n 
++0000000731 00000 n 
++0000000790 00000 n 
++trailer
++<<
++/ID 
++[<19f084bba15208e3e3b1b500cc99b52d><19f084bba15208e3e3b1b500cc99b52d>]
++% ReportLab generated PDF document -- digest (opensource)
++
++/Info 5 0 R
++/Root 4 0 R
++/Size 8
++>>
++startxref
++3912
++%%EOF
+diff --git a/tests/picklist_pdf_layouts.ts b/tests/picklist_pdf_layouts.ts
+new file mode 100644
+index 0000000..cb46a59
+--- /dev/null
++++ b/tests/picklist_pdf_layouts.ts
+@@ -0,0 +1,37 @@
++/**
++ * End-to-end picklist PDF test: runs the real parsePicklist() on PDFs laid out like a Colgate SAP page,
++ * including rows whose party name wraps onto two lines (rows 16 and 20), and compares EVERY party name
++ * and Net Payable amount to ground truth.
++ *
++ * Fixtures (tests/fixtures/picklist):
++ *   single_line.pdf          - no wrapped names
++ *   wrapped_same_baseline.pdf- name continues on a second line, other cells on the first line's baseline
++ *   wrapped_centered.pdf     - name wraps and the other cells are vertically centred (as on the printed page)
++ * Run: npx tsx tests/picklist_pdf_layouts.ts
++ */
++import { readFileSync } from 'node:fs';
++import { parsePicklist } from '../src/features/import/parsers/picklistParser';
++
++const dir = new URL('./fixtures/picklist/', import.meta.url);
++const expected: { name: string; amount: number }[] = JSON.parse(readFileSync(new URL('expected.json', dir), 'utf8'));
++const FILES = ['single_line.pdf', 'wrapped_same_baseline.pdf', 'wrapped_centered.pdf'];
++
++const realLog = console.log;
++let failed = 0;
++for (const f of FILES) {
++  console.log = () => {}; // parser is chatty
++  const file = new File([readFileSync(new URL(f, dir))], f, { type: 'application/pdf' });
++  const r = await parsePicklist(file);
++  console.log = realLog;
++
++  const got = new Map(r.parties.map(p => [p.partyName, p.totalAmount]));
++  const wrong = expected.filter(e => got.get(e.name) !== e.amount);
++  const ok = r.parties.length === expected.length && wrong.length === 0 && r.validation?.status === 'verified';
++  console.log(`${ok ? 'PASS' : 'FAIL'}  ${f}  (${r.parties.length}/${expected.length} parties, ${r.validation?.status})`);
++  if (!ok) {
++    failed++;
++    wrong.forEach(w => console.log(`        missing/wrong: "${w.name}" expected Rs.${w.amount}, got ${got.get(w.name) ?? 'nothing'}`));
++  }
++}
++console.log(failed === 0 ? '\nAll layouts parsed exactly' : `\n${failed} layout(s) FAILED`);
++process.exit(failed === 0 ? 0 : 1);
+diff --git a/tests/picklist_validation.ts b/tests/picklist_validation.ts
+new file mode 100644
+index 0000000..5c3b1b3
+--- /dev/null
++++ b/tests/picklist_validation.ts
+@@ -0,0 +1,49 @@
++/**
++ * Picklist invoice-table cross-check tests.
++ * Data: the 24 Net Payable values from a real Colgate SAP picklist (route VAN KOTUL 1/2, 18.12.2025),
++ * whose printed Total row is 43369.00.
++ * Run: npx tsx tests/picklist_validation.ts
++ */
++import { validateInvoiceTable } from '../src/features/import/parsers/picklistValidation';
++
++const NETS = [365, 2254, 3729, 890, 4132, 209, 209, 209, 2739, 1235, 180, 5454,
++              180, 180, 180, 180, 6607, 608, 1265, 624, 3847, 1219, 4561, 2313];
++let failed = 0;
++function check(name: string, cond: boolean) {
++  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}`);
++  if (!cond) failed++;
++}
++
++// 1. Complete, correct page
++let v = validateInvoiceTable({ rowNets: NETS, lastSrNo: 24, printedTotals: [43369] });
++check('correct page -> verified', v.status === 'verified' && v.parsedTotal === 43369 && v.issues.length === 0);
++
++// 2. A row lost (e.g. wrapped name split across lines) -> must be flagged
++v = validateInvoiceTable({ rowNets: NETS.filter((_, i) => i !== 15), lastSrNo: 24, printedTotals: [43369] });
++check('missing row 16 (Rs.180) -> mismatch', v.status === 'mismatch' && v.issues.length === 2);
++
++// 3. A misread digit (4561 read as 4361) with all rows present -> flagged by total
++const misread = [...NETS]; misread[22] = 4361;
++v = validateInvoiceTable({ rowNets: misread, lastSrNo: 24, printedTotals: [43369] });
++check('misread amount -> mismatch', v.status === 'mismatch');
++
++// 4. No printed Total found -> cannot verify, but not blocked
++v = validateInvoiceTable({ rowNets: NETS, lastSrNo: 24, printedTotals: [] });
++check('no Total row -> unverified (not blocked)', v.status === 'unverified');
++
++// 5. Per-page sub-totals that add up to the parsed sum are accepted
++v = validateInvoiceTable({ rowNets: NETS, lastSrNo: 24, printedTotals: [20000, 23369] });
++check('per-page sub-totals -> verified', v.status === 'verified');
++
++// 6. Nothing parsed at all
++v = validateInvoiceTable({ rowNets: [], lastSrNo: null, printedTotals: [43369] });
++check('zero rows -> mismatch', v.status === 'mismatch');
++
++// 7. Rupee-level rounding noise tolerated, a Rs.5 gap is not
++v = validateInvoiceTable({ rowNets: NETS, lastSrNo: 24, printedTotals: [43369.4] });
++check('0.40 gap tolerated', v.status === 'verified');
++v = validateInvoiceTable({ rowNets: NETS, lastSrNo: 24, printedTotals: [43374] });
++check('Rs.5 gap flagged', v.status === 'mismatch');
++
++console.log(failed === 0 ? '\nAll tests passed' : `\n${failed} test(s) FAILED`);
++process.exit(failed === 0 ? 0 : 1);

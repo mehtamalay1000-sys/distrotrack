@@ -23,6 +23,21 @@ export interface ParsedPicklistLoadItem {
   quantity: number;
 }
 
+/**
+ * Result of cross-checking the parsed invoice table against the totals printed on the SAP page.
+ *  - verified:   row Net Payable sum matches the printed Total row and no serial numbers are missing
+ *  - mismatch:   sum differs, rows are missing, or no rows were found -> import should be blocked until acknowledged
+ *  - unverified: nothing contradicts the data, but no printed Total row was found to compare against
+ */
+export interface PicklistValidation {
+  status: 'verified' | 'mismatch' | 'unverified';
+  parsedTotal: number;
+  printedTotal: number | null;
+  rowCount: number;
+  expectedRows: number | null;
+  issues: string[];
+}
+
 export interface ParsedPicklist {
   picklistNumber: string;
   date: string;
@@ -36,6 +51,7 @@ export interface ParsedPicklist {
   pageCount: number;
   rawText: string;
   warnings: string[];
+  validation?: PicklistValidation;
 }
 
 export interface ParsedInvoiceItem {
