@@ -230,8 +230,16 @@ export async function getPayments(): Promise<Payment[]> {
   // Fetch pending credit payments
   const pendingCreditPayments = await fetchPendingCreditPayments();
 
+  // Deduplicate: if a legacy credit row exists in payments for the same delivery_id, prefer authoritative pendingCreditPayments
+  const pendingCreditDeliveryIds = new Set(
+    pendingCreditPayments.map((c) => c.delivery_id).filter(Boolean)
+  );
+  const filteredRecorded = recordedPayments.filter(
+    (p) => !(p.payment_mode === 'credit' && p.delivery_id && pendingCreditDeliveryIds.has(p.delivery_id))
+  );
+
   // Combine active pending credit payments with recorded payments
-  return [...pendingCreditPayments, ...recordedPayments];
+  return [...pendingCreditPayments, ...filteredRecorded];
 }
 
 export async function getWorkerPayments(workerId: string, workerName?: string): Promise<Payment[]> {
@@ -286,7 +294,14 @@ export async function getWorkerPayments(workerId: string, workerName?: string): 
   // Fetch worker's pending credit payments
   const pendingCreditPayments = await fetchPendingCreditPayments({ workerId });
 
-  return [...pendingCreditPayments, ...recordedPayments];
+  const pendingCreditDeliveryIds = new Set(
+    pendingCreditPayments.map((c) => c.delivery_id).filter(Boolean)
+  );
+  const filteredRecorded = recordedPayments.filter(
+    (p) => !(p.payment_mode === 'credit' && p.delivery_id && pendingCreditDeliveryIds.has(p.delivery_id))
+  );
+
+  return [...pendingCreditPayments, ...filteredRecorded];
 }
 
 /**
@@ -382,6 +397,51 @@ export async function rejectUpiPayment(paymentId: string, reason: string, actorI
   });
   if (error) {
     throw new Error(`UPI rejection failed: ${error.message}`);
+  }
+  return data;
+}
+
+/** Approve a worker-recorded payment (Cash or UPI) (Admin/Master only). */
+export async function approveWorkerPayment(paymentId: string, notes?: string, actorId: string = 'Admin'): Promise<any> {
+  const { data, error } = await supabase.rpc('approve_worker_payment_with_ledger', {
+    p_payment_id: paymentId,
+    p_actor_id: actorId,
+    p_notes: notes || null,
+  });
+  if (error) {
+    throw new Error(`Payment approval failed: ${error.message}`);
+  }
+  return data;
+}
+
+/** Bulk-approve pending worker-recorded payments (Admin/Master only). */
+export async function approveWorkerPaymentsBulk(paymentIds: string[], notes: string = 'Bulk approved by Admin', actorId: string = 'Admin'): Promise<any> {
+  if (!paymentIds.length) {
+    throw new Error('Select at least one pending payment to approve.');
+  }
+  const { data, error } = await supabase.rpc('approve_worker_payments_bulk', {
+    p_payment_ids: paymentIds,
+    p_notes: notes,
+    p_actor_id: actorId,
+  });
+  if (error) {
+    throw new Error(`Bulk payment approval failed: ${error.message}`);
+  }
+  return data;
+}
+
+/** Reject a worker-recorded payment (Cash or UPI) (Admin/Master only). */
+export async function rejectWorkerPayment(paymentId: string, reason: string, actorId: string = 'Admin'): Promise<any> {
+  if (!reason || !reason.trim()) {
+    throw new Error('Rejection reason is required');
+  }
+  const { data, error } = await supabase.rpc('reject_worker_payment_with_ledger', {
+    p_payment_id: paymentId,
+    p_reason: reason.trim(),
+    p_actor_id: actorId,
+  });
+  if (error) {
+    throw new Error(`Payment rejection failed: ${error.message}`);
   }
   return data;
 }

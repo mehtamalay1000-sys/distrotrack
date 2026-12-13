@@ -122,9 +122,12 @@ export function parseNumber(val: string | number | undefined | null): number {
 export function normalizeCode(code: string): string {
   if (!code) return '';
   const trimmed = code.trim().toUpperCase();
-  // Strip leading C or S prefixes and leading zeros to get canonical customer digits
-  const digits = trimmed.replace(/^[CS]/i, '').replace(/^0+/, '');
-  return digits || trimmed;
+  // Restrict normalization strictly to validated SAP numeric/C/S-prefixed customer codes
+  if (/^[CS]?0*[0-9]+$/i.test(trimmed)) {
+    const digits = trimmed.replace(/^[CS]/i, '').replace(/^0+/, '');
+    return digits || '0';
+  }
+  return trimmed;
 }
 
 /**

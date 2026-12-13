@@ -26,6 +26,7 @@ export function PicklistDetailPage() {
   const [selectedProductId, setSelectedProductId] = useState('');
   const [adjustmentQty, setAdjustmentQty] = useState('');
   const [adjustmentReason, setAdjustmentReason] = useState('');
+  const [reconcileReason, setReconcileReason] = useState('');
 
   const { data: picklist, isLoading, error } = useQuery({
     queryKey: ['picklist', id],
@@ -52,11 +53,18 @@ export function PicklistDetailPage() {
   // Admin/Master authorization mutation (NO PIN REQUIRED — uses authenticated session)
   const authorizeMut = useMutation({
     mutationFn: async ({ action, notes }: { action: 'approve' | 'reject'; notes?: string }) => {
-      return await adminAuthorizeRouteReconciliation(id!, action, notes);
+      if (!notes || !notes.trim()) {
+        throw new Error('Please enter an audited reason before authorizing or rejecting reconciliation.');
+      }
+      return await adminAuthorizeRouteReconciliation(id!, action, notes.trim());
     },
     onSuccess: (_, variables) => {
+      setReconcileReason('');
       qc.invalidateQueries({ queryKey: ['picklist', id] });
       qc.invalidateQueries({ queryKey: ['picklists'] });
+      qc.invalidateQueries({ queryKey: ['routes'] });
+      qc.invalidateQueries({ queryKey: ['route-profitability'] });
+      qc.invalidateQueries({ queryKey: ['dashboard-stats'] });
       qc.invalidateQueries({ queryKey: ['picklist-stock-check', id] });
       qc.invalidateQueries({ queryKey: ['picklist-exceptions', id] });
       refetchStock();
@@ -198,7 +206,9 @@ export function PicklistDetailPage() {
       </div>
 
       {/* ── Route Reconciliation Review Panel (Admin/Master Session) ── */}
-      {(picklist.status === 'pending_reconciliation' || (exceptions && exceptions.length > 0)) && (
+      {(picklist.status === 'pending_reconciliation' ||
+        (picklist as any).financial_reconciliation_status === 'discrepancy' ||
+        (exceptions && exceptions.length > 0)) && (
         <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-3 shadow-sm">
           <div className="flex items-center justify-between flex-wrap gap-3">
             <div className="flex items-center gap-2">
@@ -212,29 +222,35 @@ export function PicklistDetailPage() {
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-2">
-              {picklist.status === 'pending_reconciliation' && (
-                <>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => authorizeMut.mutate({ action: 'reject' })}
-                    disabled={authorizeMut.isPending}
-                  >
-                    Reject Recount
-                  </Button>
-                  <Button
-                    size="sm"
-                    icon={<CheckCircle2 className="h-4 w-4" />}
-                    onClick={() => authorizeMut.mutate({ action: 'approve' })}
-                    disabled={authorizeMut.isPending}
-                    className="bg-emerald-600 hover:bg-emerald-700 text-white"
-                  >
-                    {authorizeMut.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Authorize & Close Route'}
-                  </Button>
-                </>
-              )}
-            </div>
+            {(picklist.status === 'pending_reconciliation' ||
+              (picklist as any).financial_reconciliation_status === 'discrepancy') && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <input
+                  type="text"
+                  placeholder="Audited approval / rejection reason *"
+                  value={reconcileReason}
+                  onChange={(e) => setReconcileReason(e.target.value)}
+                  className="h-8 px-2.5 text-xs rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-surface-800 text-surface-900 dark:text-white min-w-[220px]"
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => authorizeMut.mutate({ action: 'reject', notes: reconcileReason })}
+                  disabled={authorizeMut.isPending}
+                >
+                  Reject Recount
+                </Button>
+                <Button
+                  size="sm"
+                  icon={<CheckCircle2 className="h-4 w-4" />}
+                  onClick={() => authorizeMut.mutate({ action: 'approve', notes: reconcileReason })}
+                  disabled={authorizeMut.isPending}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                >
+                  {authorizeMut.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Authorize & Close Route'}
+                </Button>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs bg-white dark:bg-surface-800 p-3 rounded-lg border border-amber-200 dark:border-amber-800/60">

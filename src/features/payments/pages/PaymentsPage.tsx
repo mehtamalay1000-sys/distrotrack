@@ -17,6 +17,9 @@ import {
   updateChequeStatus,
   verifyUpiPayment,
   rejectUpiPayment,
+  approveWorkerPayment,
+  approveWorkerPaymentsBulk,
+  rejectWorkerPayment,
   markDeliveryCredit,
 } from '../services/paymentService';
 import { getParties } from '@/features/parties/services/partyService';
@@ -32,8 +35,11 @@ export function PaymentsPage() {
   const qc = useQueryClient();
   const [search, setSearch] = useState('');
   const [selectedRouteId, setSelectedRouteId] = useState<string>('all');
-  const [statusTab, setStatusTab] = useState<'all' | 'paid' | 'pending_upi' | 'remaining'>('all');
+  const [statusTab, setStatusTab] = useState<'all' | 'paid' | 'pending_cash' | 'pending_upi' | 'remaining'>('all');
   const [modalOpen, setModalOpen] = useState(false);
+  const [submitIdempotencyKey, setSubmitIdempotencyKey] = useState<string>(() =>
+    typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `pmt-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  );
   const [showUpiQR, setShowUpiQR] = useState(false);
   const [upiPartyName, setUpiPartyName] = useState('');
   const [formError, setFormError] = useState('');
@@ -142,12 +148,32 @@ export function PaymentsPage() {
     onError: (e: Error) => toast.error(e.message),
   });
 
-  const rejectUpiMut = useMutation({
-    mutationFn: (args: { paymentId: string; reason: string }) =>
-      rejectUpiPayment(args.paymentId, args.reason),
+  const approveCashMut = useMutation({
+    mutationFn: (paymentId: string) => approveWorkerPayment(paymentId, 'Approved by Admin'),
     onSuccess: () => {
       invalidateAllFinancialQueries();
-      toast.success('UPI payment rejected and invoice balance released.');
+      toast.success('Worker cash payment approved and posted to party ledger.');
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const bulkApproveCashMut = useMutation({
+    mutationFn: (paymentIds: string[]) => approveWorkerPaymentsBulk(paymentIds, 'Bulk approved by Admin'),
+    onSuccess: (res) => {
+      invalidateAllFinancialQueries();
+      toast.success(`Approved ${res?.approved_count || 0} pending worker cash payment(s).`);
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const rejectUpiMut = useMutation({
+    mutationFn: (args: { paymentId: string; reason: string; mode?: string }) =>
+      args.mode === 'cash'
+        ? rejectWorkerPayment(args.paymentId, args.reason)
+        : rejectUpiPayment(args.paymentId, args.reason),
+    onSuccess: () => {
+      invalidateAllFinancialQueries();
+      toast.success('Payment rejected and invoice balance released.');
       setRejectingUpi(null);
       setUpiRejectReason('');
     },
@@ -190,6 +216,9 @@ export function PaymentsPage() {
 
   function openCreate() {
     setFormError('');
+    setSubmitIdempotencyKey(
+      typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `pmt-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
     setForm({
       party_id: '',
       delivery_id: '',
@@ -207,6 +236,9 @@ export function PaymentsPage() {
 
   function closeModal() {
     setFormError('');
+    setSubmitIdempotencyKey(
+      typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `pmt-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
     setModalOpen(false);
   }
 
@@ -242,6 +274,7 @@ export function PaymentsPage() {
       reference_number: form.payment_mode === 'upi' ? form.reference_number.trim() : undefined,
       cheque_number: form.payment_mode === 'cheque' ? form.cheque_number.trim() : undefined,
       notes: form.notes.trim() || undefined,
+      idempotency_key: submitIdempotencyKey,
     });
   }
 
@@ -273,6 +306,14 @@ export function PaymentsPage() {
     return rId === selectedRouteId;
   });
 
+  function isCashPendingApproval(p: Payment): boolean {
+    return (
+      p.payment_mode === 'cash' &&
+      !['reversed', 'bounced', 'cancelled', 'rejected'].includes(p.status) &&
+      (p.status === 'pending' || p.verification_status === 'pending_verification')
+    );
+  }
+
   function isUpiPendingVerif(p: Payment): boolean {
     return (
       p.payment_mode === 'upi' &&
@@ -282,7 +323,13 @@ export function PaymentsPage() {
   }
 
   function isRealizedPayment(p: Payment): boolean {
-    if (p.payment_mode === 'cash') return p.status === 'collected' || p.status === 'cleared';
+    if (p.payment_mode === 'cash') {
+      return (
+        (p.status === 'collected' || p.status === 'cleared') &&
+        p.verification_status !== 'pending_verification' &&
+        p.verification_status !== 'rejected'
+      );
+    }
     if (p.payment_mode === 'cheque') return p.status === 'cleared';
     if (p.payment_mode === 'upi') {
       return (
@@ -340,12 +387,14 @@ export function PaymentsPage() {
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
 
   const pendingUpiCount = routeFiltered.filter((p) => isUpiPendingVerif(p)).length;
+  const pendingCashCount = routeFiltered.filter((p) => isCashPendingApproval(p)).length;
 
   // ── 3. Apply Tab & Search Filters for Table ──────────────────────────
   const finalFiltered = routeFiltered.filter((p) => {
     if (hideReversed && (p.status === 'reversed' || p.status === 'rejected' || p.status === 'cancelled')) return false;
 
     if (statusTab === 'paid' && !isRealizedPayment(p)) return false;
+    if (statusTab === 'pending_cash' && !isCashPendingApproval(p)) return false;
     if (statusTab === 'pending_upi' && !isUpiPendingVerif(p)) return false;
     if (statusTab === 'remaining' && p.payment_mode !== 'credit' && !p.is_pending_credit) return false;
 
@@ -523,6 +572,16 @@ export function PaymentsPage() {
             Realized ({routeFiltered.filter((p) => isRealizedPayment(p)).length})
           </button>
           <button
+            onClick={() => setStatusTab('pending_cash')}
+            className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer ${
+              statusTab === 'pending_cash'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'text-surface-600 dark:text-surface-400 hover:text-indigo-600'
+            }`}
+          >
+            Pending Cash ({pendingCashCount})
+          </button>
+          <button
             onClick={() => setStatusTab('pending_upi')}
             className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer ${
               statusTab === 'pending_upi'
@@ -546,6 +605,20 @@ export function PaymentsPage() {
 
         {/* Filters & Search */}
         <div className="flex items-center gap-3">
+          {pendingCashCount > 0 && (
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<Check className="h-3.5 w-3.5 text-emerald-600" />}
+              loading={bulkApproveCashMut.isPending}
+              onClick={() => {
+                const ids = routeFiltered.filter((p) => isCashPendingApproval(p)).map((p) => p.id);
+                if (ids.length > 0) bulkApproveCashMut.mutate(ids);
+              }}
+            >
+              Approve Pending Cash ({pendingCashCount})
+            </Button>
+          )}
           {payments.some((p) => p.status === 'reversed') && (
             <label className="flex items-center gap-1.5 text-xs text-surface-600 dark:text-surface-400 cursor-pointer select-none">
               <input
@@ -611,11 +684,14 @@ export function PaymentsPage() {
 
                 const isReversed = p.status === 'reversed' || p.status === 'cancelled' || p.status === 'rejected';
                 const isChequePending = p.payment_mode === 'cheque' && p.status === 'pending';
+                const isCashPending = isCashPendingApproval(p);
                 const isUpiPending = isUpiPendingVerif(p);
                 const isGenuineSettled = isPaid || p.status === 'bounced' || p.status === 'reversed';
 
                 const statusLabel = p.is_pending_credit
                   ? (p.delivery?.is_explicit_credit ? 'Explicit Credit' : 'Unpaid Balance')
+                  : isCashPending
+                  ? 'Pending Approval'
                   : isUpiPending
                   ? 'Pending Verification'
                   : p.payment_mode === 'upi' && p.verification_status === 'verified'
@@ -749,6 +825,31 @@ export function PaymentsPage() {
                         >
                           <Eye className="h-4 w-4" />
                         </button>
+
+                        {/* Worker Cash Approval Lifecycle */}
+                        {isCashPending && (
+                          <>
+                            <button
+                              onClick={() => approveCashMut.mutate(p.id)}
+                              disabled={approveCashMut.isPending}
+                              className="px-2 py-1 rounded bg-emerald-100 hover:bg-emerald-200 text-emerald-800 dark:bg-emerald-950 dark:hover:bg-emerald-900 dark:text-emerald-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                              title="Approve Worker Cash Collection"
+                            >
+                              <Check className="h-3 w-3" /> Approve
+                            </button>
+                            <button
+                              onClick={() => {
+                                setRejectingUpi(p);
+                                setUpiRejectReason('');
+                              }}
+                              disabled={rejectUpiMut.isPending}
+                              className="px-2 py-1 rounded bg-rose-100 hover:bg-rose-200 text-rose-800 dark:bg-rose-950 dark:hover:bg-rose-900 dark:text-rose-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                              title="Reject Worker Cash Payment"
+                            >
+                              <X className="h-3 w-3" /> Reject
+                            </button>
+                          </>
+                        )}
 
                         {/* Online / UPI Verification Lifecycle */}
                         {isUpiPending && (
@@ -1164,7 +1265,11 @@ export function PaymentsPage() {
                   return;
                 }
                 if (rejectingUpi) {
-                  rejectUpiMut.mutate({ paymentId: rejectingUpi.id, reason: upiRejectReason.trim() });
+                  rejectUpiMut.mutate({
+                    paymentId: rejectingUpi.id,
+                    reason: upiRejectReason.trim(),
+                    mode: rejectingUpi.payment_mode,
+                  });
                 }
               }}
             >

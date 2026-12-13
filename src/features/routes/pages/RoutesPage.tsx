@@ -132,12 +132,22 @@ export function RoutesPage() {
     onError: (e: Error) => toast.error(e.message),
   });
 
-  // Mark entire route as complete (requires all deliveries to be explicitly finalized first)
+  // Mark entire route as complete atomically & idempotently via backend RPC
   const markRouteCompleteMut = useMutation({
     mutationFn: async (route: Route) => {
+      if (!isMockMode()) {
+        const { data, error } = await supabase.rpc('admin_complete_route', {
+          p_route_id: route.id,
+        });
+        if (error) throw new Error(error.message);
+        return {
+          totalCash: Number((data as any)?.total_cash || 0),
+          alreadyCompleted: Boolean((data as any)?.already_completed),
+        };
+      }
+
       const routeParties = parties.filter(p => p.route_id === route.id || p.route?.code === route.code);
       const partyIds = new Set(routeParties.map(p => p.id));
-
       const routeDeliveries = deliveries.filter(d => partyIds.has(d.party_id) || d.picklist?.route_id === route.id);
       const routePicklists = picklists.filter(pl => pl.route_id === route.id || pl.route?.code === route.code);
 
@@ -151,24 +161,15 @@ export function RoutesPage() {
       const now = new Date().toISOString();
       for (const pl of routePicklists) {
         if (pl.status !== 'completed') {
-          if (!isMockMode()) {
-            const { error: plErr } = await supabase
-              .from('picklists')
-              .update({ status: 'completed', completed_at: pl.completed_at || now })
-              .eq('id', pl.id);
-            if (plErr) throw new Error(`Failed to close picklist ${pl.picklist_number}: ${plErr.message}`);
-          } else {
-            mockStore.savePicklist({ ...pl, status: 'completed', completed_at: pl.completed_at || now });
-          }
+          mockStore.savePicklist({ ...pl, status: 'completed', completed_at: pl.completed_at || now });
         }
       }
-
       await updateRoute(route.id, { status: 'completed' as any });
       const rProfits = (routeProfitability?.routes || []).filter(
         (it: RouteProfitabilityItem) => it.route_id === route.id || it.route_code === route.code
       );
       const totalCash = rProfits.reduce((s, r) => s + Number(r.cash_collected || 0), 0);
-      return { totalCash };
+      return { totalCash, alreadyCompleted: false };
     },
     onSuccess: (result) => {
       qc.invalidateQueries({ queryKey: QK.routes });
@@ -181,7 +182,11 @@ export function RoutesPage() {
       qc.invalidateQueries({ queryKey: QK.workerHistoryAny });
       qc.invalidateQueries({ queryKey: QK.masterOperations });
       qc.invalidateQueries({ queryKey: QK.masterAllWorkers });
-      toast.success(`Route marked complete! Realized cash: ${formatCurrency(result?.totalCash || 0)}`);
+      toast.success(
+        result?.alreadyCompleted
+          ? 'Route is already marked complete.'
+          : `Route marked complete! Realized cash: ${formatCurrency(result?.totalCash || 0)}`
+      );
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -525,9 +530,10 @@ export function RoutesPage() {
                         variant={isAllDelivered ? 'secondary' : 'primary'}
                         icon={<CheckCircle2 className="h-4 w-4 text-emerald-500" />}
                         loading={markRouteCompleteMut.isPending}
+                        disabled={route.status === 'completed' || markRouteCompleteMut.isPending}
                         onClick={() => markRouteCompleteMut.mutate(route)}
                       >
-                        {isAllDelivered ? 'Route Complete ✓' : 'Mark Route Complete'}
+                        {route.status === 'completed' ? 'Route Complete ✓' : isAllDelivered ? 'Mark Route Complete ✓' : 'Mark Route Complete'}
                       </Button>
 
                       <div className="relative">
@@ -598,6 +604,7 @@ export function RoutesPage() {
                           const pendingSettlementAmt = activeRealPayments
                             .filter(
                               p =>
+                                (p.payment_mode === 'cash' && (p.status === 'pending' || p.verification_status === 'pending_verification')) ||
                                 (p.payment_mode === 'upi' && p.verification_status === 'pending_verification') ||
                                 (p.payment_mode === 'cheque' && p.status === 'pending')
                             )

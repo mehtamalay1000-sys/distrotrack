@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useState, useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Plus, Search, MoreHorizontal, Edit2, Trash2, Building2, Phone, MapPin } from 'lucide-react';
 import { PageHeader, Button, Input, Select, Modal, EmptyState, LoadingState, ErrorState, StatusBadge } from '@/shared/ui';
-import { getParties, createParty, updateParty, deleteParty } from '../services/partyService';
+import { getParties, getPartiesOutstandingSummary, createParty, updateParty, deleteParty } from '../services/partyService';
 import { getRoutes } from '@/features/routes/services/routeService';
+import { normalizeCode } from '@/features/import/parsers/helpers';
 import { formatCurrency } from '@/shared/utils/format';
 import type { Party } from '@/lib/database.types';
 
@@ -19,7 +20,74 @@ export function PartiesPage() {
   });
 
   const { data: parties = [], isLoading, error } = useQuery({ queryKey: ['parties'], queryFn: getParties });
+  const { data: outstandingSummary = [] } = useQuery({
+    queryKey: ['parties-outstanding-summary'],
+    queryFn: getPartiesOutstandingSummary,
+  });
   const { data: routes = [] } = useQuery({ queryKey: ['routes'], queryFn: getRoutes });
+
+  const summaryMap = useMemo(() => {
+    const map = new Map<string, (typeof outstandingSummary)[0]>();
+    for (const row of outstandingSummary) {
+      map.set(row.party_id, row);
+    }
+    return map;
+  }, [outstandingSummary]);
+
+  const consolidatedParties = useMemo(() => {
+    const groups = new Map<
+      string,
+      {
+        primary: Party;
+        aliasCodes: string[];
+        effectiveOutstanding: number;
+        pendingUpi: number;
+        pendingCheque: number;
+        pendingCashApproval: number;
+        hasIncompleteLedger: boolean;
+      }
+    >();
+
+    for (const p of parties) {
+      const normKey = normalizeCode(p.code) || p.id;
+      const sum = summaryMap.get(p.id);
+      const effOut = sum ? Number(sum.effective_outstanding || 0) : Number(p.outstanding_amount || 0);
+      const pUpi = sum ? Number(sum.pending_upi_amount || 0) : 0;
+      const pChq = sum ? Number(sum.pending_cheque_amount || 0) : 0;
+      const pCash = sum ? Number(sum.pending_cash_approval_amount || 0) : 0;
+      const incomplete = sum ? Boolean(sum.has_incomplete_ledger) : false;
+
+      const existing = groups.get(normKey);
+      if (!existing) {
+        groups.set(normKey, {
+          primary: p,
+          aliasCodes: [],
+          effectiveOutstanding: effOut,
+          pendingUpi: pUpi,
+          pendingCheque: pChq,
+          pendingCashApproval: pCash,
+          hasIncompleteLedger: incomplete,
+        });
+      } else {
+        // Prefer C000... code or assigned route as primary display record
+        const pIsCanonical = /^C0*\d+$/i.test(p.code.trim());
+        const existingIsCanonical = /^C0*\d+$/i.test(existing.primary.code.trim());
+        if ((pIsCanonical && !existingIsCanonical) || (!existing.primary.route_id && p.route_id)) {
+          existing.aliasCodes.push(existing.primary.code);
+          existing.primary = p;
+        } else if (p.code !== existing.primary.code) {
+          existing.aliasCodes.push(p.code);
+        }
+        existing.effectiveOutstanding = Number((existing.effectiveOutstanding + effOut).toFixed(2));
+        existing.pendingUpi = Number((existing.pendingUpi + pUpi).toFixed(2));
+        existing.pendingCheque = Number((existing.pendingCheque + pChq).toFixed(2));
+        existing.pendingCashApproval = Number((existing.pendingCashApproval + pCash).toFixed(2));
+        existing.hasIncompleteLedger = existing.hasIncompleteLedger || incomplete;
+      }
+    }
+
+    return Array.from(groups.values());
+  }, [parties, summaryMap]);
 
   const createMut = useMutation({
     mutationFn: createParty,
@@ -37,9 +105,10 @@ export function PartiesPage() {
     onError: (e: Error) => toast.error(e.message),
   });
 
-  const filtered = parties.filter((p) =>
+  const filtered = consolidatedParties.filter(({ primary: p, aliasCodes }) =>
     p.name.toLowerCase().includes(search.toLowerCase()) ||
     p.code.toLowerCase().includes(search.toLowerCase()) ||
+    aliasCodes.some((c) => c.toLowerCase().includes(search.toLowerCase())) ||
     (p.city ?? '').toLowerCase().includes(search.toLowerCase())
   );
 
@@ -98,12 +167,17 @@ export function PartiesPage() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((p) => (
+              {filtered.map(({ primary: p, aliasCodes, effectiveOutstanding, pendingUpi, pendingCheque, pendingCashApproval, hasIncompleteLedger }) => (
                 <tr key={p.id}>
                   <td>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-mono text-xs bg-surface-100 dark:bg-surface-700 text-surface-800 dark:text-surface-200 px-1.5 py-0.5 rounded font-medium">{p.code}</span>
                       <span className="font-medium text-surface-900 dark:text-surface-100">{p.name}</span>
+                      {aliasCodes.length > 0 && (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300" title={`Consolidated SAP codes: ${[p.code, ...aliasCodes].join(', ')}`}>
+                          Also: {aliasCodes.join(', ')}
+                        </span>
+                      )}
                     </div>
                   </td>
                   <td>
@@ -116,9 +190,27 @@ export function PartiesPage() {
                   </td>
                   <td>{p.route ? <span className="text-sm font-medium text-surface-700 dark:text-surface-300">{p.route.name} ({p.route.code})</span> : <span className="text-xs text-surface-400">Unassigned</span>}</td>
                   <td>
-                    <span className={`font-medium ${p.outstanding_amount > 0 ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-surface-600 dark:text-surface-400'}`}>
-                      {formatCurrency(p.outstanding_amount)}
-                    </span>
+                    <div className="space-y-0.5">
+                      <span className={`font-medium ${effectiveOutstanding > 0 ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-surface-600 dark:text-surface-400'}`}>
+                        {formatCurrency(effectiveOutstanding)}
+                      </span>
+                      {hasIncompleteLedger && (
+                        <div className="text-[10px] text-amber-600/90 dark:text-amber-400/90">
+                          Legacy ledger incomplete
+                        </div>
+                      )}
+                      {(pendingUpi > 0 || pendingCheque > 0 || pendingCashApproval > 0) && (
+                        <div className="text-[10px] text-indigo-600 dark:text-indigo-400 font-medium">
+                          {[
+                            pendingCashApproval > 0 ? `Pending Cash: ${formatCurrency(pendingCashApproval)}` : '',
+                            pendingUpi > 0 ? `Pending UPI: ${formatCurrency(pendingUpi)}` : '',
+                            pendingCheque > 0 ? `Pending Chq: ${formatCurrency(pendingCheque)}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' • ')}
+                        </div>
+                      )}
+                    </div>
                   </td>
                   <td><StatusBadge status={p.status} /></td>
                   <td>

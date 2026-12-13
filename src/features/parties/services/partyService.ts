@@ -121,15 +121,29 @@ export async function deleteParty(id: string): Promise<void> {
   }
 }
 
-/** Upsert a party by code – used during SAP import */
-export async function upsertPartyByCode(code: string, name: string, routeId?: string): Promise<Party> {
+/** Upsert a party by canonical SAP code – used during SAP picklist/invoice/master imports */
+export async function upsertPartyByCode(code: string, name: string, routeId?: string, city?: string): Promise<Party> {
   try {
+    const { data: rpcData, error: rpcErr } = await supabase.rpc('find_or_create_party_by_sap_code', {
+      p_code: code,
+      p_name: name,
+      p_route_id: routeId ?? null,
+      p_city: city ?? null,
+    });
+    if (!rpcErr && rpcData) {
+      if (isMockMode()) {
+        mockStore.saveParty(rpcData as Party);
+      }
+      return rpcData as Party;
+    }
+
+    // Fallback to exact match if RPC not yet deployed
     const { data: existing } = await supabase.from('parties').select('*').eq('code', code).single();
     if (existing) return existing as Party;
 
     const { data, error } = await supabase
       .from('parties')
-      .insert({ code, name, route_id: routeId ?? null, outstanding_amount: 0, status: 'active' })
+      .insert({ code, name, route_id: routeId ?? null, city: city ?? null, outstanding_amount: 0, status: 'active' })
       .select()
       .single();
     if (error || !data) {
@@ -148,6 +162,28 @@ export async function upsertPartyByCode(code: string, name: string, routeId?: st
     }
     throw err;
   }
+}
+
+export interface PartyOutstandingSummary {
+  party_id: string;
+  cached_outstanding: number;
+  effective_outstanding: number;
+  pending_upi_amount: number;
+  pending_cheque_amount: number;
+  pending_cash_approval_amount: number;
+  has_incomplete_ledger: boolean;
+}
+
+export async function getPartiesOutstandingSummary(): Promise<PartyOutstandingSummary[]> {
+  try {
+    const { data, error } = await supabase.rpc('get_parties_outstanding_summary');
+    if (!error && Array.isArray(data)) {
+      return data as PartyOutstandingSummary[];
+    }
+  } catch (err) {
+    console.warn('[partyService] Failed to load party outstanding summary:', err);
+  }
+  return [];
 }
 
 /** Fetch authoritative customer outstanding balance derived from party_financial_ledger */

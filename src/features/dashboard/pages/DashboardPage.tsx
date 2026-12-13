@@ -64,6 +64,27 @@ export function DashboardPage() {
   if (statsLoading || !stats) return <LoadingState message="Loading daily dashboard…" />;
 
   const monthName = now.toLocaleString('default', { month: 'long', year: 'numeric' });
+  const unpaidCreditTotal =
+    stats.incompleteLedgerPartiesCount > 0
+      ? stats.currentMonthCreditSales
+      : Math.max(
+          0,
+          Number(
+            (
+              stats.totalOutstanding -
+              stats.pendingCashApprovalAmount -
+              stats.pendingUpiAmount -
+              stats.pendingChequesAmount
+            ).toFixed(2)
+          )
+        );
+  const pendingBreakdownText = [
+    stats.pendingCashApprovalAmount > 0 ? `Pending Cash: ${formatCurrency(stats.pendingCashApprovalAmount)}` : '',
+    stats.pendingUpiAmount > 0 ? `Pending UPI: ${formatCurrency(stats.pendingUpiAmount)}` : '',
+    stats.pendingChequesAmount > 0 ? `Pending Chq: ${formatCurrency(stats.pendingChequesAmount)}` : '',
+  ]
+    .filter(Boolean)
+    .join(' • ');
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
@@ -99,21 +120,17 @@ export function DashboardPage() {
             </div>
           </div>
           <div className="text-2xl font-semibold text-surface-900 dark:text-surface-50">
-            {formatCurrency(
-              stats.incompleteLedgerPartiesCount > 0
-                ? stats.currentMonthCreditSales
-                : stats.totalOutstanding
-            )}
+            {formatCurrency(unpaidCreditTotal)}
           </div>
           <div className="mt-1.5 text-[11px] text-amber-700/90 dark:text-amber-400 font-medium space-y-0.5">
             <div>
               {stats.incompleteLedgerPartiesCount > 0
                 ? `Unpaid credit (legacy ledgers incomplete: ${stats.incompleteLedgerPartiesCount} parties)`
-                : 'Authoritative open receivables (≥ ₹0)'}
+                : 'Unpaid credit (excl. pending cash/bank)'}
             </div>
-            {(stats.pendingUpiAmount > 0 || stats.pendingChequesAmount > 0) && (
+            {pendingBreakdownText && (
               <div className="text-amber-800 dark:text-amber-300 font-semibold">
-                Pending UPI: {formatCurrency(stats.pendingUpiAmount)} • Pending Chq: {formatCurrency(stats.pendingChequesAmount)}
+                {pendingBreakdownText}
               </div>
             )}
           </div>
@@ -257,21 +274,17 @@ export function DashboardPage() {
               </div>
             </div>
             <div className="text-xl font-black text-amber-700 dark:text-amber-300 tracking-tight">
-              {formatCurrency(
-                stats.incompleteLedgerPartiesCount > 0
-                  ? stats.currentMonthCreditSales
-                  : stats.totalOutstanding
-              )}
+              {formatCurrency(unpaidCreditTotal)}
             </div>
             <div className="mt-1 text-[10px] text-amber-600/90 dark:text-amber-400 font-medium space-y-0.5">
               <div>
                 {stats.incompleteLedgerPartiesCount > 0
                   ? `Unpaid credit (legacy ledgers incomplete: ${stats.incompleteLedgerPartiesCount} parties)`
-                  : 'Authoritative open receivables (≥ ₹0)'}
+                  : 'Unpaid credit (excl. pending cash/bank)'}
               </div>
-              {(stats.pendingUpiAmount > 0 || stats.pendingChequesAmount > 0) && (
+              {pendingBreakdownText && (
                 <div className="text-amber-700 dark:text-amber-300 font-semibold">
-                  Pending UPI: {formatCurrency(stats.pendingUpiAmount)} • Pending Chq: {formatCurrency(stats.pendingChequesAmount)}
+                  {pendingBreakdownText}
                 </div>
               )}
             </div>

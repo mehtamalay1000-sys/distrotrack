@@ -9,7 +9,7 @@ CREATE TEMP TABLE _wue_results (
     status text,
     details text
 ) ON COMMIT DROP;
-GRANT ALL ON TABLE _wue_results TO authenticated;
+GRANT ALL ON TABLE _wue_results TO authenticated, service_role;
 
 DO $$
 DECLARE
@@ -34,6 +34,10 @@ DECLARE
     v_coll numeric(12, 2);
     v_del_status text;
     v_inv_status text;
+    v_pay_status text;
+    v_pay_verif text;
+    v_alloc_amt numeric(12, 2);
+    v_ledg_cnt int;
     v_err_state text;
     v_cnt int;
 BEGIN
@@ -94,18 +98,22 @@ BEGIN
     );
     v_pay_a_id := (v_res->>'payment_id')::uuid;
 
-    -- TEST 1: Wrong amount correction (1000 -> 600)
+    -- TEST 1: Wrong amount correction (1000 -> 600) remains pending Admin approval with 600 pending allocation & 0 realized
     v_res := public.worker_edit_payment_with_ledger(v_pay_a_id, 600, 'cash', NULL, NULL, NULL, NULL, 'Corrected amount', 'Wrong amount');
     v_pay_a_id := (v_res->'new_payment'->>'payment_id')::uuid;
 
+    SELECT status, verification_status INTO v_pay_status, v_pay_verif FROM public.payments WHERE id = v_pay_a_id;
+    SELECT COALESCE(SUM(allocated_amount), 0) INTO v_alloc_amt
+    FROM public.invoice_payment_allocations WHERE payment_id = v_pay_a_id AND allocation_status = 'pending';
     SELECT outstanding_amount INTO v_out FROM public.parties WHERE id = v_party_a;
     SELECT collected_amount, status INTO v_coll, v_del_status FROM public.deliveries WHERE id = v_del_a;
     SELECT status INTO v_inv_status FROM public.invoices WHERE id = v_inv_a;
 
-    IF v_out = 400 AND v_coll = 600 AND v_del_status = 'delivered' AND v_inv_status = 'partial' THEN
-        INSERT INTO _wue_results VALUES (1, 'Wrong amount correction (1000 -> 600 cash)', 'PASS', 'outstanding=400, collected=600, del=delivered, inv=partial');
+    IF v_pay_status = 'pending' AND v_pay_verif = 'pending_verification'
+       AND v_alloc_amt = 600 AND v_out = 1000 AND v_coll = 0 AND v_del_status = 'delivered' THEN
+        INSERT INTO _wue_results VALUES (1, 'Wrong amount correction (1000 -> 600 cash) pending Admin approval', 'PASS', 'status=pending, pending_alloc=600, realized=0, outstanding=1000');
     ELSE
-        INSERT INTO _wue_results VALUES (1, 'Wrong amount correction (1000 -> 600 cash)', 'FAIL', format('out=%s coll=%s del=%s inv=%s', v_out, v_coll, v_del_status, v_inv_status));
+        INSERT INTO _wue_results VALUES (1, 'Wrong amount correction (1000 -> 600 cash) pending Admin approval', 'FAIL', format('pstat=%s pver=%s alloc=%s out=%s coll=%s del=%s inv=%s', v_pay_status, v_pay_verif, v_alloc_amt, v_out, v_coll, v_del_status, v_inv_status));
     END IF;
 
     -- TEST 2: Wrong payment mode correction (600 cash -> 600 upi with UTR)
@@ -151,11 +159,13 @@ BEGIN
         p_idempotency_key := 'wue:test:partyb'
     );
     v_pay_b_id := (v_res->>'payment_id')::uuid;
+    SELECT status, verification_status INTO v_pay_status, v_pay_verif FROM public.payments WHERE id = v_pay_b_id;
 
-    IF v_out = 1000 AND v_coll = 0 AND v_pay_b_id IS NOT NULL THEN
-        INSERT INTO _wue_results VALUES (4, 'Wrong-party undo restores Party A & collects on Party B', 'PASS', 'Party A outstanding=1000, Party B collected=1000');
+    IF v_out = 1000 AND v_coll = 0 AND v_pay_b_id IS NOT NULL
+       AND v_pay_status = 'pending' AND v_pay_verif = 'pending_verification' THEN
+        INSERT INTO _wue_results VALUES (4, 'Wrong-party undo restores Party A & collects pending cash on Party B', 'PASS', 'Party A outstanding=1000, Party B cash=pending_verification');
     ELSE
-        INSERT INTO _wue_results VALUES (4, 'Wrong-party undo restores Party A & collects on Party B', 'FAIL', format('outA=%s collA=%s payB=%s', v_out, v_coll, v_pay_b_id));
+        INSERT INTO _wue_results VALUES (4, 'Wrong-party undo restores Party A & collects pending cash on Party B', 'FAIL', format('outA=%s collA=%s payB=%s pstat=%s pver=%s', v_out, v_coll, v_pay_b_id, v_pay_status, v_pay_verif));
     END IF;
 
     -- TEST 5: Unauthorized worker (Worker 2) cannot undo Worker 1's payment
@@ -219,10 +229,10 @@ BEGIN
                 PERFORM public.worker_undo_payment_with_ledger(v_pay_b_id, 'Undo on pending_reconciliation');
                 INSERT INTO _wue_results VALUES (7, 'pending_reconciliation blocks worker edit & undo', 'FAIL', 'pending_reconciliation allowed worker undo');
             EXCEPTION WHEN OTHERS THEN
-                SELECT count(*) INTO v_cnt FROM public.payments WHERE id = v_pay_b_id AND status = 'collected' AND amount = 1000;
+                SELECT count(*) INTO v_cnt FROM public.payments WHERE id = v_pay_b_id AND status = 'pending' AND verification_status = 'pending_verification' AND amount = 1000;
                 SELECT outstanding_amount INTO v_out FROM public.parties WHERE id = v_party_b;
-                IF SQLSTATE = '42501' AND v_cnt = 1 AND v_out = 0 THEN
-                    INSERT INTO _wue_results VALUES (7, 'pending_reconciliation blocks worker edit & undo', 'PASS', 'SQLSTATE 42501 on edit & undo; payment=1000 & outstanding=0 preserved');
+                IF SQLSTATE = '42501' AND v_cnt = 1 AND v_out = 1000 THEN
+                    INSERT INTO _wue_results VALUES (7, 'pending_reconciliation blocks worker edit & undo', 'PASS', 'SQLSTATE 42501 on edit & undo; pending payment=1000 & outstanding=1000 preserved');
                 ELSE
                     INSERT INTO _wue_results VALUES (7, 'pending_reconciliation blocks worker edit & undo', 'FAIL', format('state=%s cnt=%s out=%s', SQLSTATE, v_cnt, v_out));
                 END IF;
@@ -247,6 +257,19 @@ BEGIN
             INSERT INTO _wue_results VALUES (8, 'Completed route blocks worker undo', 'FAIL', SQLERRM);
         END IF;
     END;
+
+    -- TEST 9: Admin approval of pending Worker cash realizes collection & posts ledger credit once
+    PERFORM set_config('role', 'service_role', true);
+    PERFORM set_config('request.jwt.claim.sub', v_admin_uid::text, true);
+    PERFORM public.approve_worker_payment_with_ledger(v_pay_b_id, v_admin_uid::text, 'Admin approved');
+    SELECT collected_amount INTO v_coll FROM public.deliveries WHERE id = v_del_b;
+    SELECT outstanding_amount INTO v_out FROM public.parties WHERE id = v_party_b;
+    SELECT count(*) INTO v_ledg_cnt FROM public.party_financial_ledger WHERE payment_id = v_pay_b_id AND entry_type = 'payment' AND status = 'valid';
+    IF v_coll = 1000 AND v_out = 0 AND v_ledg_cnt = 1 THEN
+        INSERT INTO _wue_results VALUES (9, 'Admin approval realizes worker cash & posts ledger once', 'PASS', 'collected=1000, outstanding=0, ledger_rows=1');
+    ELSE
+        INSERT INTO _wue_results VALUES (9, 'Admin approval realizes worker cash & posts ledger once', 'FAIL', format('coll=%s out=%s ledg=%s', v_coll, v_out, v_ledg_cnt));
+    END IF;
 END $$;
 
 SELECT test_num, scenario, status, details FROM _wue_results ORDER BY test_num;

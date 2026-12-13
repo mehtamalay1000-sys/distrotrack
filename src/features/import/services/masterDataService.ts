@@ -1,5 +1,6 @@
 import { supabase } from '@/lib/supabase';
 import { mockStore } from '@/lib/mockStore';
+import { normalizeCode } from '../parsers/helpers';
 import type { ParsedPartyRow, ParsedProductRow } from '../parsers/salesExcelParser';
 import type { Party, Product } from '@/lib/database.types';
 
@@ -33,14 +34,54 @@ export async function bulkSeedMasterData(
   const total = parties.length + products.length;
   let current = 0;
 
-  // ── Upsert Parties ─────────────────────────────────────────────
+  // ── Upsert Parties (Canonical SAP Code Matching) ───────────────
+
+  // Preload existing parties once to match equivalent SAP codes (e.g. C000727813 <-> 727813)
+  const existingByNormCode = new Map<string, string>();
+  try {
+    const { data: existingParties } = await supabase.from('parties').select('id, code');
+    for (const ep of existingParties || []) {
+      const norm = normalizeCode(ep.code);
+      if (norm && !existingByNormCode.has(norm)) {
+        existingByNormCode.set(norm, ep.id);
+      }
+    }
+  } catch {
+    // fallback to RPC/exact check below
+  }
 
   for (const party of parties) {
     current++;
     onProgress?.(current, total, `Party: ${party.name}`);
 
     try {
-      // Check if party already exists by code
+      const normCode = normalizeCode(party.code);
+      if (normCode && existingByNormCode.has(normCode)) {
+        result.partiesSkipped++;
+        continue;
+      }
+
+      const { data: rpcParty, error: rpcErr } = await supabase.rpc('find_or_create_party_by_sap_code', {
+        p_code: party.code,
+        p_name: party.name,
+        p_route_id: null,
+        p_city: party.city || null,
+      });
+
+      if (!rpcErr && rpcParty) {
+        const resolved = rpcParty as Party;
+        if (normCode) existingByNormCode.set(normCode, resolved.id);
+        mockStore.saveParty(resolved);
+        // Only count as created if its code matches the newly inserted party
+        if (resolved.code.trim().toUpperCase() === party.code.trim().toUpperCase()) {
+          result.partiesCreated++;
+        } else {
+          result.partiesSkipped++;
+        }
+        continue;
+      }
+
+      // Fallback if RPC is not available
       const { data: existing } = await supabase
         .from('parties')
         .select('id')
@@ -48,11 +89,11 @@ export async function bulkSeedMasterData(
         .single();
 
       if (existing) {
+        if (normCode) existingByNormCode.set(normCode, existing.id);
         result.partiesSkipped++;
         continue;
       }
 
-      // Insert new party
       const { data, error } = await supabase
         .from('parties')
         .insert({
@@ -66,31 +107,18 @@ export async function bulkSeedMasterData(
         .single();
 
       if (error) {
-        // May be a unique constraint violation (race condition)
         if (error.code === '23505') {
           result.partiesSkipped++;
         } else {
           result.errors.push(`Party ${party.code}: ${error.message}`);
-          // Fallback to mock store
-          mockStore.saveParty({
-            code: party.code,
-            name: party.name,
-            city: party.city || undefined,
-          });
-          result.partiesCreated++;
         }
       } else if (data) {
+        if (normCode) existingByNormCode.set(normCode, data.id);
         mockStore.saveParty(data as Party);
         result.partiesCreated++;
       }
     } catch (err) {
-      // Offline / network error fallback
-      mockStore.saveParty({
-        code: party.code,
-        name: party.name,
-        city: party.city || undefined,
-      });
-      result.partiesCreated++;
+      result.errors.push(`Party ${party.code}: ${err instanceof Error ? err.message : 'Unknown error'}`);
     }
   }
 

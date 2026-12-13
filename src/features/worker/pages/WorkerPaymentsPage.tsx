@@ -24,7 +24,7 @@ export function WorkerPaymentsPage() {
 
   const [search, setSearch] = useState('');
   const [selectedRouteId, setSelectedRouteId] = useState<string>('all');
-  const [statusTab, setStatusTab] = useState<'all' | 'paid' | 'remaining'>('all');
+  const [statusTab, setStatusTab] = useState<'all' | 'paid' | 'pending' | 'remaining'>('all');
   const [modalOpen, setModalOpen] = useState(false);
   const [showUpiQR, setShowUpiQR] = useState(false);
   const [upiPartyName, setUpiPartyName] = useState('');
@@ -233,6 +233,14 @@ export function WorkerPaymentsPage() {
     return rId === selectedRouteId;
   });
 
+  function isCashPendingApproval(p: Payment): boolean {
+    return (
+      p.payment_mode === 'cash' &&
+      !['reversed', 'bounced', 'cancelled', 'rejected'].includes(p.status) &&
+      (p.status === 'pending' || p.verification_status === 'pending_verification')
+    );
+  }
+
   function isUpiPendingVerif(p: Payment): boolean {
     return (
       p.payment_mode === 'upi' &&
@@ -241,8 +249,22 @@ export function WorkerPaymentsPage() {
     );
   }
 
+  function isChequePendingClearance(p: Payment): boolean {
+    return p.payment_mode === 'cheque' && p.status === 'pending';
+  }
+
+  function isPendingSettlement(p: Payment): boolean {
+    return isCashPendingApproval(p) || isUpiPendingVerif(p) || isChequePendingClearance(p);
+  }
+
   function isRealizedPayment(p: Payment): boolean {
-    if (p.payment_mode === 'cash') return p.status === 'collected' || p.status === 'cleared';
+    if (p.payment_mode === 'cash') {
+      return (
+        (p.status === 'collected' || p.status === 'cleared') &&
+        p.verification_status !== 'pending_verification' &&
+        p.verification_status !== 'rejected'
+      );
+    }
     if (p.payment_mode === 'cheque') return p.status === 'cleared';
     if (p.payment_mode === 'upi') {
       return (
@@ -268,12 +290,30 @@ export function WorkerPaymentsPage() {
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
 
   const totalChequeUpi = routeFiltered
-    .filter((p) => (p.payment_mode === 'cheque' || p.payment_mode === 'upi') && !['reversed', 'bounced', 'cancelled', 'rejected'].includes(p.status))
+    .filter((p) => (p.payment_mode === 'cheque' || p.payment_mode === 'upi') && isRealizedPayment(p))
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+
+  const pendingCashApprovalAmt = routeFiltered
+    .filter((p) => isCashPendingApproval(p))
+    .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+
+  const pendingUpiAmt = routeFiltered
+    .filter((p) => isUpiPendingVerif(p))
+    .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+
+  const pendingChequeAmt = routeFiltered
+    .filter((p) => isChequePendingClearance(p))
+    .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+
+  const totalPendingSettlement = pendingCashApprovalAmt + pendingUpiAmt + pendingChequeAmt;
+  const realizedCount = routeFiltered.filter((p) => isRealizedPayment(p)).length;
+  const pendingCount = routeFiltered.filter((p) => isPendingSettlement(p)).length;
+  const creditCount = routeFiltered.filter((p) => p.payment_mode === 'credit' || p.is_pending_credit).length;
 
   // 3. Tab & Search Filter
   const finalFiltered = routeFiltered.filter((p) => {
-    if (statusTab === 'paid' && !isRealizedPayment(p) && !isUpiPendingVerif(p) && !(p.payment_mode === 'cheque' && p.status === 'pending')) return false;
+    if (statusTab === 'paid' && !isRealizedPayment(p)) return false;
+    if (statusTab === 'pending' && !isPendingSettlement(p)) return false;
     if (statusTab === 'remaining' && p.payment_mode !== 'credit' && !p.is_pending_credit) return false;
 
     const matchesSearch =
@@ -400,10 +440,25 @@ export function WorkerPaymentsPage() {
           <span className="font-extrabold text-emerald-600 dark:text-emerald-400">{formatCurrency(totalCash)}</span>
         </div>
         <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl p-3 flex items-center justify-between">
-          <span className="text-surface-500 dark:text-surface-400 font-medium">Cheque / UPI</span>
+          <span className="text-surface-500 dark:text-surface-400 font-medium">Realized Chq / UPI</span>
           <span className="font-extrabold text-blue-600 dark:text-blue-400">{formatCurrency(totalChequeUpi)}</span>
         </div>
       </div>
+
+      {/* Pending Approval / Settlement Breakdown */}
+      {totalPendingSettlement > 0 && (
+        <div className="bg-indigo-50/80 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/50 rounded-xl p-3 text-xs space-y-1">
+          <div className="flex items-center justify-between">
+            <span className="font-bold text-indigo-800 dark:text-indigo-300">Pending Approval / Settlement</span>
+            <span className="font-extrabold text-indigo-700 dark:text-indigo-300">{formatCurrency(totalPendingSettlement)}</span>
+          </div>
+          <div className="text-[11px] text-indigo-700/90 dark:text-indigo-400 flex flex-wrap gap-x-3 gap-y-0.5">
+            {pendingCashApprovalAmt > 0 && <span>Cash Approval: {formatCurrency(pendingCashApprovalAmt)}</span>}
+            {pendingUpiAmt > 0 && <span>Pending UPI: {formatCurrency(pendingUpiAmt)}</span>}
+            {pendingChequeAmt > 0 && <span>Pending Chq: {formatCurrency(pendingChequeAmt)}</span>}
+          </div>
+        </div>
+      )}
 
       {/* ── Status Tabs & Search ──────────────────────────────────────── */}
       <div className="space-y-2">
@@ -426,7 +481,17 @@ export function WorkerPaymentsPage() {
                 : 'text-surface-500 dark:text-surface-400'
             }`}
           >
-            Paid ({routeFiltered.filter((p) => p.payment_mode !== 'credit').length})
+            Paid ({realizedCount})
+          </button>
+          <button
+            onClick={() => setStatusTab('pending')}
+            className={`flex-1 py-1.5 rounded-lg transition-all cursor-pointer text-center ${
+              statusTab === 'pending'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'text-surface-500 dark:text-surface-400'
+            }`}
+          >
+            Pending ({pendingCount})
           </button>
           <button
             onClick={() => setStatusTab('remaining')}
@@ -436,7 +501,7 @@ export function WorkerPaymentsPage() {
                 : 'text-surface-500 dark:text-surface-400'
             }`}
           >
-            Credit ({routeFiltered.filter((p) => p.payment_mode === 'credit').length})
+            Credit ({creditCount})
           </button>
         </div>
 
@@ -468,16 +533,19 @@ export function WorkerPaymentsPage() {
         <div className="space-y-2">
           {finalFiltered.map((p) => {
             const isPaid = isRealizedPayment(p);
+            const isCashPending = isCashPendingApproval(p);
             const isUpiPending = isUpiPendingVerif(p);
             const isCreditRow = p.payment_mode === 'credit' || p.is_pending_credit;
             const statusText = isCreditRow
               ? 'Credit / Udhar'
+              : isCashPending
+              ? 'Pending Admin Approval'
               : isUpiPending
               ? 'Pending Verification'
               : p.payment_mode === 'upi' && p.verification_status === 'verified'
               ? 'UPI Verified'
               : p.status === 'rejected' || p.verification_status === 'rejected'
-              ? 'UPI Rejected'
+              ? `${p.payment_mode.toUpperCase()} Rejected`
               : p.payment_mode === 'cheque' && p.status === 'pending'
               ? 'Pending Cheque'
               : `${p.payment_mode} (${p.status})`;
@@ -493,6 +561,7 @@ export function WorkerPaymentsPage() {
               picklistRecon === 'reconciled' ||
               picklistRecon === 'closed';
             const isSettledProtection =
+              (p.payment_mode === 'cash' && p.verification_status === 'verified') ||
               (p.payment_mode === 'upi' && p.verification_status === 'verified') ||
               (p.payment_mode === 'cheque' && p.status === 'cleared');
             const isInactive = ['reversed', 'cancelled', 'rejected', 'bounced'].includes(p.status);

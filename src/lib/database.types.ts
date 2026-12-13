@@ -554,6 +554,7 @@ export interface FinancialSummary {
   admin_office_collections?: number;
   online_payments_recorded?: number;
   verified_online_payments?: number;
+  cash_pending_approval?: number;
   upi_pending_verification?: number;
   rejected_online_payments?: number;
   upi_collected?: number;

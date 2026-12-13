@@ -1281,6 +1281,7 @@ export function WorkerRoutePage() {
             const pendingSettledAmt = activePays
               .filter(
                 (p) =>
+                  (p.payment_mode === 'cash' && (p.status === 'pending' || p.verification_status === 'pending_verification')) ||
                   (p.payment_mode === 'upi' && p.verification_status === 'pending_verification') ||
                   (p.payment_mode === 'cheque' && p.status === 'pending')
               )
