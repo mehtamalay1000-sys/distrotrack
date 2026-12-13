@@ -136,6 +136,13 @@ export async function upsertPartyByCode(code: string, name: string, routeId?: st
       }
       return rpcData as Party;
     }
+    if (
+      rpcErr &&
+      rpcErr.code !== 'PGRST202' &&
+      !rpcErr.message?.includes('Could not find the function')
+    ) {
+      throw new Error(rpcErr.message || `Failed to resolve party ${code}`);
+    }
 
     // Fallback to exact match if RPC not yet deployed
     const { data: existing } = await supabase.from('parties').select('*').eq('code', code).single();

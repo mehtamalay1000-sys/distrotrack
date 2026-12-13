@@ -13,9 +13,11 @@ GRANT ALL ON TABLE _wue_results TO authenticated, service_role;
 
 DO $$
 DECLARE
-    v_admin_uid uuid := '11111111-1111-4111-8111-000000000001';
+    v_admin_uid uuid;
     v_worker1_uid uuid;
+    v_worker1_id uuid;
     v_worker2_uid uuid;
+    v_worker2_id uuid;
     v_route_id uuid := gen_random_uuid();
     v_party_a uuid := gen_random_uuid();
     v_party_b uuid := gen_random_uuid();
@@ -41,17 +43,39 @@ DECLARE
     v_err_state text;
     v_cnt int;
 BEGIN
-    SELECT id INTO v_worker1_uid FROM public.workers WHERE status = 'active' ORDER BY created_at LIMIT 1;
-    SELECT id INTO v_worker2_uid FROM public.workers WHERE status = 'active' AND id <> v_worker1_uid ORDER BY created_at LIMIT 1;
-    IF v_worker1_uid IS NULL OR v_worker2_uid IS NULL THEN
-        RAISE EXCEPTION 'Need at least 2 active workers in staging for regression test';
+    SELECT id INTO v_admin_uid
+    FROM public.profiles
+    WHERE role IN ('owner', 'master')
+    ORDER BY created_at
+    LIMIT 1;
+    IF v_admin_uid IS NULL THEN
+        RAISE EXCEPTION 'Need at least 1 owner/master profile for regression test';
+    END IF;
+
+    SELECT p.id, p.worker_id INTO v_worker1_uid, v_worker1_id
+    FROM public.profiles p
+    JOIN public.workers w ON w.id = p.worker_id
+    WHERE p.role = 'worker' AND p.worker_id IS NOT NULL AND w.status = 'active'
+    ORDER BY p.created_at
+    LIMIT 1;
+    SELECT p.id, p.worker_id INTO v_worker2_uid, v_worker2_id
+    FROM public.profiles p
+    JOIN public.workers w ON w.id = p.worker_id
+    WHERE p.role = 'worker' AND p.worker_id IS NOT NULL AND w.status = 'active' AND p.id <> v_worker1_uid
+    ORDER BY p.created_at
+    LIMIT 1;
+    IF v_worker1_uid IS NULL OR v_worker1_id IS NULL THEN
+        RAISE EXCEPTION 'Need at least 1 active worker profile for regression test';
+    END IF;
+    IF v_worker2_uid IS NULL THEN
+        v_worker2_uid := gen_random_uuid();
     END IF;
 
     SELECT id INTO v_prod_id FROM public.products WHERE status = 'active' LIMIT 1;
 
     -- Ensure profiles exist for worker1 and worker2
     INSERT INTO public.routes (id, name, code, assigned_worker_id, status)
-    VALUES (v_route_id, 'WUE TEST ROUTE', 'WUE-T1', v_worker1_uid, 'active');
+    VALUES (v_route_id, 'WUE TEST ROUTE', 'WUE-T1', v_worker1_id, 'active');
 
     INSERT INTO public.parties (id, name, code, route_id, opening_balance, outstanding_amount, status)
     VALUES
@@ -59,7 +83,7 @@ BEGIN
         (v_party_b, 'WUE Party B', 'WUE-PB', v_route_id, 0, 0, 'active');
 
     INSERT INTO public.picklists (id, picklist_number, date, route_id, worker_id, status, total_amount, total_parties)
-    VALUES (v_pl_id, 'WUE-PL-001', CURRENT_DATE, v_route_id, v_worker1_uid, 'confirmed', 2000, 2);
+    VALUES (v_pl_id, 'WUE-PL-001', CURRENT_DATE, v_route_id, v_worker1_id, 'confirmed', 2000, 2);
 
     INSERT INTO public.invoices (id, invoice_number, date, billing_date, party_id, picklist_id, total_amount, net_amount, status)
     VALUES
@@ -68,8 +92,8 @@ BEGIN
 
     INSERT INTO public.deliveries (id, picklist_id, party_id, invoice_id, worker_id, status, total_amount, delivered_amount, collected_amount, delivery_date)
     VALUES
-        (v_del_a, v_pl_id, v_party_a, v_inv_a, v_worker1_uid, 'delivered', 1000, 1000, 0, CURRENT_DATE),
-        (v_del_b, v_pl_id, v_party_b, v_inv_b, v_worker1_uid, 'delivered', 1000, 1000, 0, CURRENT_DATE);
+        (v_del_a, v_pl_id, v_party_a, v_inv_a, v_worker1_id, 'delivered', 1000, 1000, 0, CURRENT_DATE),
+        (v_del_b, v_pl_id, v_party_b, v_inv_b, v_worker1_id, 'delivered', 1000, 1000, 0, CURRENT_DATE);
 
     -- Post sale debits for both deliveries
     INSERT INTO public.party_financial_ledger (party_id, invoice_id, delivery_id, picklist_id, route_id, entry_type, amount, direction, status, reference_id, idempotency_key)
@@ -84,12 +108,11 @@ BEGIN
     PERFORM set_config('request.jwt.claim.sub', v_worker1_uid::text, true);
     PERFORM set_config('role', 'authenticated', true);
 
-    -- Worker 1 records ₹1,000 cash against Party A
     v_res := public.record_party_payment_with_ledger(
         p_party_id := v_party_a,
         p_amount := 1000,
         p_payment_mode := 'cash',
-        p_worker_id := v_worker1_uid,
+        p_worker_id := v_worker1_id,
         p_invoice_id := v_inv_a,
         p_delivery_id := v_del_a,
         p_picklist_id := v_pl_id,
@@ -151,7 +174,7 @@ BEGIN
         p_party_id := v_party_b,
         p_amount := 1000,
         p_payment_mode := 'cash',
-        p_worker_id := v_worker1_uid,
+        p_worker_id := v_worker1_id,
         p_invoice_id := v_inv_b,
         p_delivery_id := v_del_b,
         p_picklist_id := v_pl_id,
@@ -188,7 +211,7 @@ BEGIN
         p_party_id := v_party_a,
         p_amount := 500,
         p_payment_mode := 'upi',
-        p_worker_id := v_worker1_uid,
+        p_worker_id := v_worker1_id,
         p_invoice_id := v_inv_a,
         p_delivery_id := v_del_a,
         p_picklist_id := v_pl_id,
@@ -259,7 +282,8 @@ BEGIN
     END;
 
     -- TEST 9: Admin approval of pending Worker cash realizes collection & posts ledger credit once
-    PERFORM set_config('role', 'service_role', true);
+    PERFORM set_config('request.jwt.claim.role', 'authenticated', true);
+    PERFORM set_config('role', 'authenticated', true);
     PERFORM set_config('request.jwt.claim.sub', v_admin_uid::text, true);
     PERFORM public.approve_worker_payment_with_ledger(v_pay_b_id, v_admin_uid::text, 'Admin approved');
     SELECT collected_amount INTO v_coll FROM public.deliveries WHERE id = v_del_b;

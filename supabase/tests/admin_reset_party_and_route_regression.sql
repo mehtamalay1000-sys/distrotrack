@@ -9,12 +9,13 @@ CREATE TEMP TABLE _ar_results (
     status text,
     details text
 ) ON COMMIT DROP;
-GRANT ALL ON TABLE _ar_results TO authenticated;
+GRANT ALL ON TABLE _ar_results TO authenticated, service_role;
 
 DO $$
 DECLARE
-    v_admin_uid uuid := '11111111-1111-4111-8111-000000000001';
+    v_admin_uid uuid;
     v_worker_uid uuid;
+    v_worker_id uuid;
     v_route_id uuid := gen_random_uuid();
     v_prod_id uuid;
     v_prod_sku text;
@@ -49,11 +50,29 @@ DECLARE
     v_upi_pay_id uuid;
     v_err_state text;
 BEGIN
-    SELECT id INTO v_worker_uid FROM public.workers WHERE status = 'active' ORDER BY created_at LIMIT 1;
+    SELECT id INTO v_admin_uid
+    FROM public.profiles
+    WHERE role IN ('owner', 'master')
+    ORDER BY created_at
+    LIMIT 1;
+    IF v_admin_uid IS NULL THEN
+        RAISE EXCEPTION 'Need at least 1 owner/master profile for regression test';
+    END IF;
+
+    SELECT p.id, p.worker_id INTO v_worker_uid, v_worker_id
+    FROM public.profiles p
+    JOIN public.workers w ON w.id = p.worker_id
+    WHERE p.role = 'worker' AND p.worker_id IS NOT NULL AND w.status = 'active'
+    ORDER BY p.created_at
+    LIMIT 1;
+    IF v_worker_uid IS NULL OR v_worker_id IS NULL THEN
+        RAISE EXCEPTION 'Need at least 1 active worker profile for regression test';
+    END IF;
+
     SELECT id, sku INTO v_prod_id, v_prod_sku FROM public.products WHERE status = 'active' LIMIT 1;
 
     INSERT INTO public.routes (id, name, code, assigned_worker_id, status)
-    VALUES (v_route_id, 'ADMIN RESET TEST', 'AR-01', v_worker_uid, 'active');
+    VALUES (v_route_id, 'ADMIN RESET TEST', 'AR-01', v_worker_id, 'active');
 
     -- Party A has ₹500 opening Udhari that MUST be preserved across resets
     INSERT INTO public.parties (id, name, code, route_id, opening_balance, outstanding_amount, status)
@@ -64,12 +83,12 @@ BEGIN
 
     INSERT INTO public.picklists (id, picklist_number, date, route_id, worker_id, status, total_amount, total_parties)
     VALUES
-        (v_pl1, 'AR-PL-001', CURRENT_DATE, v_route_id, v_worker_uid, 'in_progress', 3000, 2),
-        (v_pl2, 'AR-PL-002', CURRENT_DATE, v_route_id, v_worker_uid, 'in_progress', 1500, 1);
+        (v_pl1, 'AR-PL-001', CURRENT_DATE, v_route_id, v_worker_id, 'in_progress', 3000, 2),
+        (v_pl2, 'AR-PL-002', CURRENT_DATE, v_route_id, v_worker_id, 'in_progress', 1500, 1);
 
     -- Route load for Session 1 (15 units)
     INSERT INTO public.inventory_movements (product_id, sku, movement_type, quantity, direction, from_location, to_location, picklist_id, route_id, worker_id, idempotency_key)
-    VALUES (v_prod_id, v_prod_sku, 'route_load', 15, 'out', 'warehouse', 'vehicle', v_pl1, v_route_id, v_worker_uid, 'ar:load:' || v_pl1::text);
+    VALUES (v_prod_id, v_prod_sku, 'route_load', 15, 'out', 'warehouse', 'vehicle', v_pl1, v_route_id, v_worker_id, 'ar:load:' || v_pl1::text);
 
     INSERT INTO public.invoices (id, invoice_number, date, billing_date, party_id, picklist_id, total_amount, net_amount, status)
     VALUES
@@ -79,9 +98,9 @@ BEGIN
 
     INSERT INTO public.deliveries (id, picklist_id, party_id, invoice_id, worker_id, status, total_amount)
     VALUES
-        (v_da, v_pl1, v_pa, v_ia, v_worker_uid, 'out_for_delivery', 1000),
-        (v_db, v_pl1, v_pb, v_ib, v_worker_uid, 'out_for_delivery', 2000),
-        (v_dc, v_pl2, v_pc, v_ic, v_worker_uid, 'out_for_delivery', 1500);
+        (v_da, v_pl1, v_pa, v_ia, v_worker_id, 'out_for_delivery', 1000),
+        (v_db, v_pl1, v_pb, v_ib, v_worker_id, 'out_for_delivery', 2000),
+        (v_dc, v_pl2, v_pc, v_ic, v_worker_id, 'out_for_delivery', 1500);
 
     INSERT INTO public.delivery_items (id, delivery_id, product_id, sku, product_name, ordered_qty, free_quantity, rate, amount, ordered_amount)
     VALUES
@@ -90,7 +109,7 @@ BEGIN
         (v_dic, v_dc, v_prod_id, v_prod_sku, 'Test Prod', 5, 0, 300, 1500, 1500);
 
     INSERT INTO public.expenses (id, picklist_id, route_id, worker_id, category, amount, date, status)
-    VALUES (v_exp_id, v_pl1, v_route_id, v_worker_uid, 'Fuel', 150, CURRENT_DATE, 'approved');
+    VALUES (v_exp_id, v_pl1, v_route_id, v_worker_id, 'Fuel', 150, CURRENT_DATE, 'approved');
 
     v_items_a := jsonb_build_array(jsonb_build_object('delivery_item_id', v_dia, 'delivered_qty', 5, 'delivered_free_qty', 0, 'returned_qty', 0, 'returned_free_qty', 0, 'damaged_qty', 0, 'damaged_free_qty', 0));
     v_items_b := jsonb_build_array(jsonb_build_object('delivery_item_id', v_dib, 'delivered_qty', 10, 'delivered_free_qty', 0, 'returned_qty', 0, 'returned_free_qty', 0, 'damaged_qty', 0, 'damaged_free_qty', 0));
@@ -101,9 +120,9 @@ BEGIN
     PERFORM set_config('request.jwt.claim.sub', v_admin_uid::text, true);
     PERFORM set_config('role', 'authenticated', true);
 
-    PERFORM public.complete_delivery_with_ledger(v_da, v_worker_uid, v_items_a, 'cash', 1000);
-    PERFORM public.complete_delivery_with_ledger(v_db, v_worker_uid, v_items_b, 'cash', 2000);
-    PERFORM public.complete_delivery_with_ledger(v_dc, v_worker_uid, v_items_c, 'credit', 0);
+    PERFORM public.complete_delivery_with_ledger(v_da, v_worker_id, v_items_a, 'cash', 1000);
+    PERFORM public.complete_delivery_with_ledger(v_db, v_worker_id, v_items_b, 'cash', 2000);
+    PERFORM public.complete_delivery_with_ledger(v_dc, v_worker_id, v_items_c, 'credit', 0);
 
     -- TEST 1: Worker rejected on all preview & reset RPCs
     PERFORM set_config('request.jwt.claim.sub', v_worker_uid::text, true);
@@ -129,7 +148,7 @@ BEGIN
     SELECT outstanding_amount INTO v_out_c FROM public.parties WHERE id = v_pc;
 
     -- Re-complete Party A on Credit to test re-entry
-    PERFORM public.complete_delivery_with_ledger(v_da, v_worker_uid, v_items_a, 'credit', 0);
+    PERFORM public.complete_delivery_with_ledger(v_da, v_worker_id, v_items_a, 'credit', 0);
     SELECT outstanding_amount INTO v_out_b FROM public.parties WHERE id = v_pa; -- should now be 500 + 1000 = 1500
 
     IF v_out_a = 500 AND v_del_status = 'pending' AND v_inv_amt = 1000 AND v_ord_qty = 5 AND v_out_c = 1500 AND v_out_b = 1500 THEN
@@ -144,7 +163,7 @@ BEGIN
     SELECT outstanding_amount INTO v_out_a FROM public.parties WHERE id = v_pa;
     SELECT outstanding_amount INTO v_out_b FROM public.parties WHERE id = v_pb;
     -- Re-record cash payment on Party B without repeating delivery
-    PERFORM public.record_party_payment_with_ledger(v_pb, 2000, 'cash', v_worker_uid, v_ib, v_db, v_pl1, v_route_id, NULL, NULL, NULL, NULL, 'Re-collected', CURRENT_DATE, 'ar:repay:b');
+    PERFORM public.record_party_payment_with_ledger(v_pb, 2000, 'cash', v_worker_id, v_ib, v_db, v_pl1, v_route_id, NULL, NULL, NULL, NULL, 'Re-collected', CURRENT_DATE, 'ar:repay:b');
     SELECT outstanding_amount INTO v_out_c FROM public.parties WHERE id = v_pb;
 
     IF v_del_status = 'delivered' AND v_out_a = 1500 AND v_out_b = 2000 AND v_out_c = 0 THEN
@@ -154,8 +173,10 @@ BEGIN
     END IF;
 
     -- TEST 4: Reset Entire Route (even from pending_reconciliation) preserves SAP picklist, worker, expenses & Session 2, and allows re-entry
+    PERFORM set_config('request.jwt.claim.role', 'service_role', true);
     PERFORM set_config('role', 'service_role', true);
     UPDATE public.picklists SET status = 'pending_reconciliation' WHERE id = v_pl1;
+    PERFORM set_config('request.jwt.claim.role', 'authenticated', true);
     PERFORM set_config('role', 'authenticated', true);
     PERFORM set_config('request.jwt.claim.sub', v_admin_uid::text, true);
 
@@ -166,7 +187,7 @@ BEGIN
     SELECT count(*) INTO v_exp_cnt FROM public.expenses WHERE id = v_exp_id;
 
     -- Re-complete Party B after full route reset
-    PERFORM public.complete_delivery_with_ledger(v_db, v_worker_uid, v_items_b, 'cash', 2000);
+    PERFORM public.complete_delivery_with_ledger(v_db, v_worker_id, v_items_b, 'cash', 2000);
     SELECT outstanding_amount INTO v_out_b FROM public.parties WHERE id = v_pb;
 
     IF v_pl1_status = 'confirmed' AND v_del_status = 'pending' AND v_out_a = 500 AND v_exp_cnt = 1 AND v_out_b = 0 THEN
@@ -176,14 +197,16 @@ BEGIN
     END IF;
 
     -- TEST 5: Bank-verified UPI & Reconciled route blocked
-    v_res := public.record_party_payment_with_ledger(v_pa, 500, 'upi', v_worker_uid, v_ia, v_da, v_pl1, v_route_id, 'UTRAR99', NULL, NULL, NULL, NULL, CURRENT_DATE, 'ar:upi:99');
+    v_res := public.record_party_payment_with_ledger(v_pa, 500, 'upi', v_worker_id, v_ia, v_da, v_pl1, v_route_id, 'UTRAR99', NULL, NULL, NULL, NULL, CURRENT_DATE, 'ar:upi:99');
     v_upi_pay_id := (v_res->>'payment_id')::uuid;
     PERFORM public.verify_upi_payment_with_ledger(v_upi_pay_id, v_admin_uid::text, 'Verified');
 
     v_res := public.admin_get_picklist_reset_preview(v_pl1, 'entire_route');
     IF (v_res->>'can_reset')::boolean = false THEN
+        PERFORM set_config('request.jwt.claim.role', 'service_role', true);
         PERFORM set_config('role', 'service_role', true);
         UPDATE public.picklists SET financial_reconciliation_status = 'reconciled' WHERE id = v_pl2;
+        PERFORM set_config('request.jwt.claim.role', 'authenticated', true);
         PERFORM set_config('role', 'authenticated', true);
         v_res := public.admin_get_picklist_reset_preview(v_pl2, 'entire_route');
         IF (v_res->>'can_reset')::boolean = false THEN

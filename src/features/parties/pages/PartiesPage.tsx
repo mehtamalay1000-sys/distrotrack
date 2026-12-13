@@ -49,7 +49,10 @@ export function PartiesPage() {
     >();
 
     for (const p of parties) {
-      const normKey = normalizeCode(p.code) || p.id;
+      const normCode = normalizeCode(p.code);
+      const normName = (p.name || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '');
+      const isUnknownName = !normName || normName === 'UNKNOWN' || normName === 'UNKNOWNCUSTOMER';
+      const normKey = normCode && !isUnknownName ? `${normCode}::${normName}` : p.id;
       const sum = summaryMap.get(p.id);
       const effOut = sum ? Number(sum.effective_outstanding || 0) : Number(p.outstanding_amount || 0);
       const pUpi = sum ? Number(sum.pending_upi_amount || 0) : 0;

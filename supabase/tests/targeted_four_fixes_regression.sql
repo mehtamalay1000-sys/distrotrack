@@ -223,15 +223,15 @@ BEGIN
             RAISE EXCEPTION 'Test 4b failed: worker was allowed to approve own cash payment';
         END IF;
 
-        -- Also test Worker delivery WITH linked SAP invoice
+        -- Also test Worker delivery WITH linked SAP invoice (distinct party on v_picklist_open_id)
         INSERT INTO public.invoices (
             invoice_number, picklist_id, party_id, date, total_amount, net_amount, status
         ) VALUES (
-            'INV065-' || substr(gen_random_uuid()::text, 1, 6), v_picklist_open_id, v_party_upi, CURRENT_DATE, 500, 500, 'pending'
+            'INV065-' || substr(gen_random_uuid()::text, 1, 6), v_picklist_open_id, v_party_unledgered, CURRENT_DATE, 500, 500, 'pending'
         ) RETURNING id INTO v_inv_worker;
 
         INSERT INTO public.deliveries (picklist_id, invoice_id, party_id, worker_id, status, total_amount, delivery_date)
-        VALUES (v_picklist_open_id, v_inv_worker, v_party_upi, v_worker_id, 'pending', 500, CURRENT_DATE)
+        VALUES (v_picklist_open_id, v_inv_worker, v_party_unledgered, v_worker_id, 'pending', 500, CURRENT_DATE)
         RETURNING id INTO v_del_worker_inv;
 
         INSERT INTO public.delivery_items (delivery_id, product_id, sku, product_name, ordered_qty, free_quantity, rate, amount, ordered_amount)
