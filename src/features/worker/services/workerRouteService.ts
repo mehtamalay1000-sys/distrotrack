@@ -116,7 +116,7 @@ export async function getRouteDeliveries(picklistId: string): Promise<Delivery[]
   try {
     const { data, error } = await supabase
       .from('deliveries')
-      .select('*, party:parties(*), invoice:invoices(*), items:delivery_items(*)')
+      .select('*, party:parties(*), invoice:invoices(*), items:delivery_items(*), payments:payments(id, amount, payment_mode, status, verification_status, reference_number, cheque_number, cheque_date, cheque_bank, notes, recorded_by_role)')
       .eq('picklist_id', picklistId)
       .order('sequence_order', { ascending: true });
     if (!error && data) {
@@ -1199,4 +1199,42 @@ export async function getWorkerPerformanceMetrics(workerId: string, workerName?:
     allProductsList,
     routesList,
   };
+}
+
+/**
+ * Atomically collect remaining unpaid, unclassified cash balances for selected
+ * fully-delivered invoices on an active, unsubmitted route.
+ */
+export async function collectRemainingCash(input: {
+  picklistId: string;
+  deliveryIds: string[];
+  confirmCashReceived: boolean;
+  idempotencyKey?: string;
+}): Promise<{
+  success: boolean;
+  picklist_id: string;
+  collected_count: number;
+  total_collected_amount: number;
+  payment_ids: string[];
+}> {
+  if (!input.picklistId) throw new Error('Picklist ID is required.');
+  if (!input.deliveryIds || input.deliveryIds.length === 0) {
+    throw new Error('Select at least one eligible party to collect cash.');
+  }
+  if (!input.confirmCashReceived) {
+    throw new Error('Please confirm that you have physically received the cash.');
+  }
+
+  const { data, error } = await supabase.rpc('worker_collect_remaining_cash_with_ledger', {
+    p_picklist_id: input.picklistId,
+    p_delivery_ids: input.deliveryIds,
+    p_confirm_cash_received: true,
+    p_idempotency_key: input.idempotencyKey || `ui_bulk_${Date.now()}`,
+  });
+
+  if (error) {
+    throw new Error(`Bulk cash collection failed: ${error.message}`);
+  }
+
+  return data;
 }

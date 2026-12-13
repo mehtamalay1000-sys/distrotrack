@@ -19,6 +19,9 @@ import {
   IndianRupee,
   Receipt,
   Wallet,
+  Pencil,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   getWorkerTodayRoute,
@@ -26,11 +29,13 @@ import {
   startRoute,
   getRouteStockCheck,
   submitRouteCheckin,
+  collectRemainingCash,
 } from '../services/workerRouteService';
+import { createPayment, workerEditPayment, workerUndoPayment } from '@/features/payments/services/paymentService';
 import { getOfficialProductName } from '@/features/products/data/productMaster';
 import { formatCurrency } from '@/shared/utils/format';
 import { supabase } from '@/lib/supabase';
-import type { Delivery, RouteReturnItemInput } from '@/lib/database.types';
+import type { Delivery, Payment, PaymentMode, RouteReturnItemInput } from '@/lib/database.types';
 import { useState } from 'react';
 
 interface RouteExpenseItem {
@@ -63,6 +68,31 @@ export function WorkerRoutePage() {
   // Financial check-in state (NO PIN REQUIRED)
   const [actualCashHandedOver, setActualCashHandedOver] = useState<string>('');
   const [cashDiscrepancyReason, setCashDiscrepancyReason] = useState<string>('');
+
+  // Bulk cash collection state
+  const [showBulkCashModal, setShowBulkCashModal] = useState(false);
+  const [selectedBulkIds, setSelectedBulkIds] = useState<string[]>([]);
+  const [confirmCashReceived, setConfirmCashReceived] = useState(false);
+  const [bulkIdempotencyKey, setBulkIdempotencyKey] = useState('');
+
+  // Inline route payment correction state
+  const [expandedDeliveryId, setExpandedDeliveryId] = useState<string | null>(null);
+  const [undoTarget, setUndoTarget] = useState<{ payment: Payment; partyName: string } | null>(null);
+  const [undoReason, setUndoReason] = useState('');
+  const [payModal, setPayModal] = useState<{
+    mode: 'edit' | 'collect';
+    payment?: Payment;
+    delivery: Delivery;
+  } | null>(null);
+  const [payForm, setPayForm] = useState({
+    amount: 0,
+    payment_mode: 'cash' as 'cash' | 'cheque' | 'upi',
+    reference_number: '',
+    cheque_number: '',
+    cheque_bank: '',
+    notes: '',
+  });
+  const [payFormError, setPayFormError] = useState('');
 
   // Expenses state
   const [expenseItems, setExpenseItems] = useState<RouteExpenseItem[]>([
@@ -245,6 +275,136 @@ export function WorkerRoutePage() {
     onError: (e: Error) => toast.error(e.message),
   });
 
+  const bulkCashMut = useMutation({
+    mutationFn: async () => {
+      if (!picklist) throw new Error('Missing picklist');
+      return await collectRemainingCash({
+        picklistId: picklist.id,
+        deliveryIds: selectedBulkIds,
+        confirmCashReceived,
+        idempotencyKey: bulkIdempotencyKey,
+      });
+    },
+    onSuccess: async (res) => {
+      setShowBulkCashModal(false);
+      setConfirmCashReceived(false);
+      setSelectedBulkIds([]);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['worker-today-route'], refetchType: 'all' }),
+        qc.invalidateQueries({ queryKey: ['worker-route-deliveries'], refetchType: 'all' }),
+        qc.invalidateQueries({ queryKey: ['worker-payments'] }),
+        qc.invalidateQueries({ queryKey: ['worker-performance-metrics'] }),
+        qc.invalidateQueries({ queryKey: ['route-financial-breakdown'] }),
+        qc.invalidateQueries({ queryKey: QK.payments }),
+        qc.invalidateQueries({ queryKey: QK.deliveries }),
+        qc.invalidateQueries({ queryKey: QK.parties }),
+        qc.invalidateQueries({ queryKey: QK.routes }),
+        qc.invalidateQueries({ queryKey: QK.picklists }),
+        qc.invalidateQueries({ queryKey: ['route-profitability'] }),
+        qc.invalidateQueries({ queryKey: QK.pendingCollections }),
+        qc.invalidateQueries({ queryKey: QK.dashboardStats }),
+        qc.invalidateQueries({ queryKey: QK.masterOperations }),
+        qc.invalidateQueries({ queryKey: QK.masterKpisAny }),
+      ]);
+      toast.success(
+        `Collected ${formatCurrency(res.total_collected_amount)} across ${res.collected_count} party(ies).`
+      );
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const invalidateActiveRouteCaches = async () => {
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: ['worker-today-route'], refetchType: 'all' }),
+      qc.invalidateQueries({ queryKey: ['worker-route-deliveries'], refetchType: 'all' }),
+      qc.invalidateQueries({ queryKey: ['worker-payments'] }),
+      qc.invalidateQueries({ queryKey: ['worker-performance-metrics'] }),
+      qc.invalidateQueries({ queryKey: ['route-financial-breakdown'] }),
+      qc.invalidateQueries({ queryKey: QK.payments }),
+      qc.invalidateQueries({ queryKey: QK.deliveries }),
+      qc.invalidateQueries({ queryKey: QK.parties }),
+      qc.invalidateQueries({ queryKey: QK.routes }),
+      qc.invalidateQueries({ queryKey: QK.picklists }),
+      qc.invalidateQueries({ queryKey: ['route-profitability'] }),
+      qc.invalidateQueries({ queryKey: QK.pendingCollections }),
+      qc.invalidateQueries({ queryKey: QK.dashboardStats }),
+      qc.invalidateQueries({ queryKey: QK.masterOperations }),
+      qc.invalidateQueries({ queryKey: QK.masterKpisAny }),
+    ]);
+  };
+
+  const inlinePayMut = useMutation({
+    mutationFn: async () => {
+      if (!payModal) throw new Error('Missing payment context');
+      if (!payForm.amount || payForm.amount <= 0) {
+        throw new Error('Amount must be greater than zero');
+      }
+      if (payForm.payment_mode === 'upi' && !payForm.reference_number.trim()) {
+        throw new Error('UPI Reference / UTR number is required');
+      }
+      if (payForm.payment_mode === 'cheque' && !payForm.cheque_number.trim()) {
+        throw new Error('Cheque number is required');
+      }
+      if (payModal.mode === 'edit' && payModal.payment) {
+        return await workerEditPayment({
+          paymentId: payModal.payment.id,
+          amount: payForm.amount,
+          payment_mode: payForm.payment_mode,
+          reference_number: payForm.reference_number,
+          cheque_number: payForm.cheque_number,
+          cheque_bank: payForm.cheque_bank,
+          notes: payForm.notes,
+          reason: 'Worker edited payment from active route',
+        });
+      }
+      return await createPayment({
+        party_id: payModal.delivery.party_id,
+        delivery_id: payModal.delivery.id,
+        invoice_id: payModal.delivery.invoice_id || undefined,
+        picklist_id: picklist?.id,
+        route_id: picklist?.route_id || undefined,
+        worker_id: workerId,
+        amount: payForm.amount,
+        payment_mode: payForm.payment_mode as PaymentMode,
+        reference_number: payForm.payment_mode === 'upi' ? payForm.reference_number.trim() : undefined,
+        cheque_number: payForm.payment_mode === 'cheque' ? payForm.cheque_number.trim() : undefined,
+        cheque_bank: payForm.payment_mode === 'cheque' ? payForm.cheque_bank.trim() || undefined : undefined,
+        notes: payForm.notes.trim() || undefined,
+      });
+    },
+    onSuccess: async () => {
+      await invalidateActiveRouteCaches();
+      toast.success(
+        payModal?.mode === 'edit'
+          ? 'Payment updated and route balances refreshed'
+          : 'Payment recorded and route balances refreshed'
+      );
+      setPayModal(null);
+      setPayFormError('');
+    },
+    onError: (e: Error) => {
+      setPayFormError(e.message);
+      toast.error(e.message);
+    },
+  });
+
+  const inlineUndoMut = useMutation({
+    mutationFn: async () => {
+      if (!undoTarget) throw new Error('Missing payment');
+      return await workerUndoPayment(
+        undoTarget.payment.id,
+        undoReason.trim() || 'Worker undo payment from active route'
+      );
+    },
+    onSuccess: async () => {
+      await invalidateActiveRouteCaches();
+      toast.success('Payment undone and outstanding balance restored');
+      setUndoTarget(null);
+      setUndoReason('');
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
   const handleOpenCheckIn = () => {
     // Check if any deliveries remain unresolved
     const unresolved = deliveries.filter(
@@ -341,7 +501,44 @@ export function WorkerRoutePage() {
   ).length;
   const total = deliveries.length;
   const isStarted = picklist.status === 'in_progress';
+  const isRouteUnsubmitted =
+    picklist.status !== 'completed' &&
+    picklist.status !== 'pending_reconciliation' &&
+    picklist.financial_reconciliation_status !== 'reconciled';
   const allDone = completed === total && total > 0;
+
+  // Eligible pending/out_for_delivery deliveries for "Complete Remaining Deliveries — Cash"
+  const eligibleBulkDeliveries = deliveries.filter((d) => {
+    if (d.status !== 'pending' && d.status !== 'out_for_delivery') return false;
+    const sapPayable = Number(d.invoice?.net_amount ?? d.total_amount ?? 0);
+    if (sapPayable <= 0) return false;
+    if (d.is_explicit_credit || d.payment_mode === 'credit') return false;
+    if (Number(d.collected_amount || 0) > 0) return false;
+    const activePays = (d.payments || []).filter(
+      (p) =>
+        !['reversed', 'cancelled', 'rejected', 'bounced'].includes(p.status) &&
+        p.verification_status !== 'rejected'
+    );
+    return activePays.length === 0;
+  });
+  const eligibleBulkTotal = eligibleBulkDeliveries.reduce(
+    (sum, d) => sum + Number(d.invoice?.net_amount ?? d.total_amount ?? 0),
+    0
+  );
+  const selectedBulkDeliveries = eligibleBulkDeliveries.filter((d) =>
+    selectedBulkIds.includes(d.id)
+  );
+  const selectedBulkTotal = selectedBulkDeliveries.reduce(
+    (sum, d) => sum + Number(d.invoice?.net_amount ?? d.total_amount ?? 0),
+    0
+  );
+
+  const openBulkCashModal = () => {
+    setSelectedBulkIds(eligibleBulkDeliveries.map((d) => d.id));
+    setConfirmCashReceived(false);
+    setBulkIdempotencyKey(`bulk_${picklist.id}_${Date.now()}`);
+    setShowBulkCashModal(true);
+  };
 
   // Elapsed time
   let elapsed = '';
@@ -419,24 +616,171 @@ export function WorkerRoutePage() {
             )}
           </button>
         ) : (
-          <div className="flex items-center justify-between pt-2 border-t border-surface-100 dark:border-surface-700">
-            <div className="flex items-center gap-2 text-xs text-surface-500">
-              <Clock className="h-3.5 w-3.5 text-blue-500" />
-              <span>Elapsed: {elapsed || 'Just started'}</span>
+          <div className="space-y-2 pt-2 border-t border-surface-100 dark:border-surface-700">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-xs text-surface-500">
+                <Clock className="h-3.5 w-3.5 text-blue-500" />
+                <span>Elapsed: {elapsed || 'Just started'}</span>
+              </div>
+              <button
+                onClick={handleOpenCheckIn}
+                className={`px-4 py-2 rounded-lg font-semibold text-xs transition-colors flex items-center gap-1.5 cursor-pointer ${
+                  allDone
+                    ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-xs'
+                    : 'bg-surface-100 dark:bg-surface-700 text-surface-700 dark:text-surface-300 hover:bg-surface-200'
+                }`}
+              >
+                <Square className="h-3.5 w-3.5" /> End Route & Check-in
+              </button>
             </div>
-            <button
-              onClick={handleOpenCheckIn}
-              className={`px-4 py-2 rounded-lg font-semibold text-xs transition-colors flex items-center gap-1.5 cursor-pointer ${
-                allDone
-                  ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-xs'
-                  : 'bg-surface-100 dark:bg-surface-700 text-surface-700 dark:text-surface-300 hover:bg-surface-200'
-              }`}
-            >
-              <Square className="h-3.5 w-3.5" /> End Route & Check-in
-            </button>
+
+            {isRouteUnsubmitted && (
+              <div className="space-y-1">
+                <button
+                  type="button"
+                  onClick={openBulkCashModal}
+                  disabled={bulkCashMut.isPending || eligibleBulkDeliveries.length === 0}
+                  className={`w-full py-2.5 px-3 rounded-xl font-bold text-xs transition-colors flex items-center justify-center gap-2 ${
+                    eligibleBulkDeliveries.length > 0
+                      ? 'text-white bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 cursor-pointer shadow-xs'
+                      : 'text-surface-500 dark:text-surface-400 bg-surface-100 dark:bg-surface-700/70 border border-surface-200 dark:border-surface-600 cursor-not-allowed'
+                  } disabled:opacity-60`}
+                >
+                  <Wallet className="h-4 w-4" />
+                  {eligibleBulkDeliveries.length > 0
+                    ? `Complete Remaining Deliveries — Cash (${eligibleBulkDeliveries.length} • ${formatCurrency(eligibleBulkTotal)})`
+                    : 'Complete Remaining Deliveries — Cash (0 eligible)'}
+                </button>
+                {eligibleBulkDeliveries.length === 0 && (
+                  <p className="text-[10px] text-center text-surface-500 dark:text-surface-400">
+                    All pending deliveries on this route have already been completed or handled.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>
+
+      {/* ── BULK CASH COLLECTION CONFIRMATION MODAL ─────────────────── */}
+      {showBulkCashModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-t-3xl sm:rounded-2xl w-full max-w-md max-h-[85vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="p-4 border-b border-surface-200 dark:border-surface-700 flex items-center justify-between bg-emerald-50 dark:bg-emerald-950/30">
+              <div className="flex items-center gap-2">
+                <div className="h-8 w-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center">
+                  <Wallet className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-surface-900 dark:text-white">
+                    Complete Remaining Deliveries — Cash
+                  </h3>
+                  <p className="text-[11px] text-surface-500 dark:text-surface-400">
+                    Completes pending deliveries in full as cash. Deselect any party whose goods were not delivered.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBulkCashModal(false)}
+                className="p-1 text-surface-400 hover:text-surface-600 text-sm font-bold cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-4 overflow-y-auto space-y-2 flex-1">
+              {eligibleBulkDeliveries.map((d) => {
+                const checked = selectedBulkIds.includes(d.id);
+                const amt = Number(d.invoice?.net_amount ?? d.total_amount ?? 0);
+                return (
+                  <label
+                    key={d.id}
+                    className={`flex items-center justify-between gap-3 p-2.5 rounded-xl border cursor-pointer transition-colors ${
+                      checked
+                        ? 'bg-emerald-50/70 dark:bg-emerald-950/20 border-emerald-300 dark:border-emerald-800'
+                        : 'bg-surface-50 dark:bg-surface-900/40 border-surface-200 dark:border-surface-700 opacity-70'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setSelectedBulkIds((prev) => [...prev, d.id]);
+                          } else {
+                            setSelectedBulkIds((prev) => prev.filter((id) => id !== d.id));
+                          }
+                        }}
+                        className="h-4 w-4 rounded border-surface-300 text-emerald-600 focus:ring-emerald-500"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-surface-900 dark:text-white truncate">
+                          {d.party?.name || 'Customer'}
+                        </div>
+                        <div className="text-[10px] text-surface-500 dark:text-surface-400 font-mono">
+                          {d.invoice?.invoice_number ? `Inv #${d.invoice.invoice_number}` : d.party?.code}
+                        </div>
+                      </div>
+                    </div>
+                    <span className="text-xs font-black text-emerald-700 dark:text-emerald-400 flex-shrink-0">
+                      {formatCurrency(amt)}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+
+            <div className="p-4 border-t border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-900/50 space-y-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-surface-600 dark:text-surface-300">
+                  Selected ({selectedBulkDeliveries.length} parties)
+                </span>
+                <span className="text-base font-black text-emerald-700 dark:text-emerald-400">
+                  {formatCurrency(selectedBulkTotal)}
+                </span>
+              </div>
+
+              <label className="flex items-start gap-2 text-xs text-surface-700 dark:text-surface-200 cursor-pointer bg-white dark:bg-surface-800 p-2.5 rounded-xl border border-surface-200 dark:border-surface-700">
+                <input
+                  type="checkbox"
+                  checked={confirmCashReceived}
+                  onChange={(e) => setConfirmCashReceived(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-surface-300 text-emerald-600 focus:ring-emerald-500"
+                />
+                <span className="font-medium">
+                  I confirm all selected goods were physically delivered in full and I have physically received <strong>{formatCurrency(selectedBulkTotal)}</strong> in cash.
+                </span>
+              </label>
+
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowBulkCashModal(false)}
+                  disabled={bulkCashMut.isPending}
+                  className="flex-1 py-2.5 rounded-xl border border-surface-300 dark:border-surface-600 text-xs font-bold text-surface-700 dark:text-surface-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    bulkCashMut.isPending ||
+                    selectedBulkDeliveries.length === 0 ||
+                    !confirmCashReceived
+                  }
+                  onClick={() => bulkCashMut.mutate()}
+                  className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                >
+                  {bulkCashMut.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  Confirm Cash Collection
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── ROUTE CHECK-IN & RECONCILIATION MODAL ─────────────────────── */}
       {showCheckIn && (
@@ -919,74 +1263,425 @@ export function WorkerRoutePage() {
             const isDone =
               d.status === 'delivered' || d.status === 'partial' || d.status === 'refused';
             const canOpen = isStarted && !isDone;
+            const canInspectCompleted = isStarted && (d.status === 'delivered' || d.status === 'partial');
+            const isExpanded = expandedDeliveryId === d.id;
+            const activePays = (d.payments || []).filter(
+              (p) =>
+                !['reversed', 'cancelled', 'rejected', 'bounced'].includes(p.status) &&
+                p.verification_status !== 'rejected'
+            );
+            const realizedPaid = activePays
+              .filter(
+                (p) =>
+                  (p.payment_mode === 'cash' && ['collected', 'cleared'].includes(p.status)) ||
+                  (p.payment_mode === 'cheque' && p.status === 'cleared') ||
+                  (p.payment_mode === 'upi' && p.verification_status === 'verified')
+              )
+              .reduce((s, p) => s + Number(p.amount || 0), 0);
+            const pendingSettledAmt = activePays
+              .filter(
+                (p) =>
+                  (p.payment_mode === 'upi' && p.verification_status === 'pending_verification') ||
+                  (p.payment_mode === 'cheque' && p.status === 'pending')
+              )
+              .reduce((s, p) => s + Number(p.amount || 0), 0);
+            const billAmt = Number(d.delivered_amount || d.total_amount || 0);
+            const remainingAmt = Math.max(0, Math.round((billAmt - realizedPaid - pendingSettledAmt) * 100) / 100);
+            const isCreditUnpaid =
+              (d.is_explicit_credit || d.payment_mode === 'credit') && remainingAmt > 0.01;
+            const isCollectLaterUnpaid =
+              !isCreditUnpaid && remainingAmt > 0.01 && activePays.length === 0 && d.status === 'delivered';
 
             return (
-              <button
+              <div
                 key={d.id}
-                onClick={() => canOpen && navigate(`/w/route/deliver/${d.id}`)}
-                disabled={!canOpen && !isDone}
-                className={`w-full text-left bg-white dark:bg-surface-800 border rounded-xl p-3.5 flex items-center gap-3 transition-colors ${
+                className={`bg-white dark:bg-surface-800 border rounded-xl overflow-hidden transition-colors ${
                   isDone
-                    ? 'border-emerald-200 dark:border-emerald-800/50 opacity-80'
+                    ? 'border-emerald-200 dark:border-emerald-800/50'
                     : canOpen
-                    ? 'border-surface-200 dark:border-surface-700 hover:border-blue-300 dark:hover:border-blue-700 active:bg-surface-50 dark:active:bg-surface-700'
+                    ? 'border-surface-200 dark:border-surface-700 hover:border-blue-300 dark:hover:border-blue-700'
                     : 'border-surface-200 dark:border-surface-700 opacity-60'
                 }`}
               >
-                <div className="text-xs font-bold text-surface-400 w-5 text-center">{idx + 1}</div>
-                {getStatusIcon(d)}
-                <div className="flex-1 min-w-0">
-                  <div
-                    className={`text-sm font-medium truncate flex items-center gap-1.5 ${
-                      isDone
-                        ? 'text-surface-500 dark:text-surface-400 line-through'
-                        : 'text-surface-900 dark:text-white'
-                    }`}
-                  >
-                    <span className="truncate">{d.party?.name || 'Unknown Party'}</span>
-                    {!isDone && Number(d.party?.outstanding_amount || 0) > 1 && (
-                      <span className="no-underline inline-flex items-center text-[9px] font-bold px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300 flex-shrink-0">
-                        Prior Udhar: {formatCurrency(Number(d.party?.outstanding_amount))}
-                      </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (canOpen) {
+                      navigate(`/w/route/deliver/${d.id}`);
+                    } else if (canInspectCompleted) {
+                      setExpandedDeliveryId(isExpanded ? null : d.id);
+                    }
+                  }}
+                  disabled={!canOpen && !canInspectCompleted}
+                  className="w-full text-left p-3.5 flex items-center gap-3 cursor-pointer disabled:cursor-default"
+                >
+                  <div className="text-xs font-bold text-surface-400 w-5 text-center">{idx + 1}</div>
+                  {getStatusIcon(d)}
+                  <div className="flex-1 min-w-0">
+                    <div
+                      className={`text-sm font-medium truncate flex items-center gap-1.5 ${
+                        isDone
+                          ? 'text-surface-700 dark:text-surface-200'
+                          : 'text-surface-900 dark:text-white'
+                      }`}
+                    >
+                      <span className="truncate">{d.party?.name || 'Unknown Party'}</span>
+                      {!isDone && Number(d.party?.outstanding_amount || 0) > 1 && (
+                        <span className="no-underline inline-flex items-center text-[9px] font-bold px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300 flex-shrink-0">
+                          Prior Udhar: {formatCurrency(Number(d.party?.outstanding_amount))}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[10px] text-surface-500 dark:text-surface-400 mt-0.5">
+                      {d.party?.code}
+                      {d.invoice?.invoice_number ? ` • Inv #${d.invoice.invoice_number}` : ''}
+                      {` • ${formatCurrency(d.total_amount)}`}
+                      {isDone &&
+                        ` • ${
+                          isCreditUnpaid
+                            ? 'CREDIT'
+                            : activePays[0]?.payment_mode
+                            ? activePays[0].payment_mode.toUpperCase()
+                            : isCollectLaterUnpaid
+                            ? 'COLLECT LATER'
+                            : (d.payment_mode || 'DONE').toUpperCase()
+                        }`}
+                    </div>
+                  </div>
+                  {isDone ? (
+                    <div className="text-right flex-shrink-0 flex items-center gap-2">
+                      <div>
+                        <div className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                          {formatCurrency(realizedPaid)}
+                        </div>
+                        {pendingSettledAmt > 0 && (
+                          <div className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
+                            Pend: {formatCurrency(pendingSettledAmt)}
+                          </div>
+                        )}
+                        {remainingAmt > 0.01 && (
+                          <div className="text-[10px] font-bold text-amber-600 dark:text-amber-400">
+                            {isCreditUnpaid ? 'Credit' : 'Unpaid'}: {formatCurrency(remainingAmt)}
+                          </div>
+                        )}
+                      </div>
+                      {canInspectCompleted && (
+                        isExpanded
+                          ? <ChevronUp className="h-4 w-4 text-surface-400" />
+                          : <ChevronDown className="h-4 w-4 text-surface-400" />
+                      )}
+                    </div>
+                  ) : canOpen ? (
+                    <ChevronRight className="h-4 w-4 text-surface-400" />
+                  ) : null}
+                </button>
+
+                {/* Inline Payment Summary & Undo/Edit Controls */}
+                {isExpanded && canInspectCompleted && (
+                  <div className="px-3.5 pb-3.5 pt-2 border-t border-surface-100 dark:border-surface-700 bg-surface-50/70 dark:bg-surface-900/40 space-y-2.5">
+                    <div className="grid grid-cols-3 gap-2 text-center bg-white dark:bg-surface-800 p-2 rounded-lg border border-surface-200 dark:border-surface-700 text-[11px]">
+                      <div>
+                        <span className="text-surface-400 block text-[9px] uppercase">Delivered</span>
+                        <span className="font-bold text-surface-900 dark:text-white">{formatCurrency(billAmt)}</span>
+                      </div>
+                      <div>
+                        <span className="text-surface-400 block text-[9px] uppercase">Collected</span>
+                        <span className="font-bold text-emerald-600 dark:text-emerald-400">{formatCurrency(realizedPaid)}</span>
+                      </div>
+                      <div>
+                        <span className="text-surface-400 block text-[9px] uppercase">Outstanding</span>
+                        <span className="font-bold text-amber-600 dark:text-amber-400">{formatCurrency(remainingAmt)}</span>
+                      </div>
+                    </div>
+
+                    {activePays.length > 0 && (
+                      <div className="space-y-1.5">
+                        {activePays.map((pay) => {
+                          const isSettledProtected =
+                            (pay.payment_mode === 'upi' && pay.verification_status === 'verified') ||
+                            (pay.payment_mode === 'cheque' && pay.status === 'cleared');
+                          const isAdminOffice =
+                            pay.recorded_by_role && ['owner', 'admin', 'master'].includes(pay.recorded_by_role);
+                          const canModifyPay = isRouteUnsubmitted && !isSettledProtected && !isAdminOffice;
+
+                          return (
+                            <div
+                              key={pay.id}
+                              className="flex items-center justify-between gap-2 bg-white dark:bg-surface-800 px-2.5 py-2 rounded-lg border border-surface-200 dark:border-surface-700 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-bold text-surface-900 dark:text-white">
+                                  {pay.payment_mode.toUpperCase()} • {formatCurrency(pay.amount)}
+                                </div>
+                                <div className="text-[10px] text-surface-500 dark:text-surface-400 truncate">
+                                  {pay.payment_mode === 'upi' && pay.verification_status === 'pending_verification'
+                                    ? `Pending Verification${pay.reference_number ? ` • UTR ${pay.reference_number}` : ''}`
+                                    : pay.payment_mode === 'cheque' && pay.status === 'pending'
+                                    ? `Pending Cheque${pay.cheque_number ? ` #${pay.cheque_number}` : ''}`
+                                    : isSettledProtected
+                                    ? 'Verified / Cleared (Admin required)'
+                                    : isAdminOffice
+                                    ? 'Admin office collection'
+                                    : pay.status}
+                                </div>
+                              </div>
+                              {canModifyPay && (
+                                <div className="flex items-center gap-1 flex-shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPayFormError('');
+                                      setPayForm({
+                                        amount: Number(pay.amount || 0),
+                                        payment_mode: (pay.payment_mode === 'upi' || pay.payment_mode === 'cheque' ? pay.payment_mode : 'cash'),
+                                        reference_number: pay.reference_number || '',
+                                        cheque_number: pay.cheque_number || '',
+                                        cheque_bank: pay.cheque_bank || '',
+                                        notes: pay.notes || '',
+                                      });
+                                      setPayModal({ mode: 'edit', payment: pay, delivery: d });
+                                    }}
+                                    className="px-2 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Pencil className="h-2.5 w-2.5" /> Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setUndoReason('');
+                                      setUndoTarget({ payment: pay, partyName: d.party?.name || 'Customer' });
+                                    }}
+                                    className="px-2 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <RotateCcw className="h-2.5 w-2.5" /> Undo
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {isRouteUnsubmitted && remainingAmt > 0.01 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPayFormError('');
+                          setPayForm({
+                            amount: remainingAmt,
+                            payment_mode: 'cash',
+                            reference_number: '',
+                            cheque_number: '',
+                            cheque_bank: '',
+                            notes: isCreditUnpaid
+                              ? `Converted from Credit for ${d.party?.name || 'Customer'}`
+                              : '',
+                          });
+                          setPayModal({ mode: 'collect', delivery: d });
+                        }}
+                        className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5"
+                      >
+                        <IndianRupee className="h-3.5 w-3.5" />
+                        {isCreditUnpaid
+                          ? `Change Credit / Collect (${formatCurrency(remainingAmt)})`
+                          : `Collect Payment (${formatCurrency(remainingAmt)})`}
+                      </button>
                     )}
                   </div>
-                  <div className="text-[10px] text-surface-500 dark:text-surface-400 mt-0.5">
-                    {d.party?.code}
-                    {d.invoice?.invoice_number ? ` • Inv #${d.invoice.invoice_number}` : ''}
-                    {` • ${formatCurrency(d.total_amount)}`}
-                    {isDone && d.payment_mode && ` • ${d.payment_mode.toUpperCase()}`}
-                  </div>
-                </div>
-                {isDone ? (
-                  <div className="text-right flex-shrink-0">
-                    <div className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                      {formatCurrency(d.collected_amount)}
-                    </div>
-                    {(() => {
-                      // For non-credit payments, only show Udhar if collected < invoice total by more than ₹1
-                      // This guards against floating-point noise and stale delivered_amount fields
-                      const invoiceDue = Number(d.total_amount || 0);
-                      const collected = Number(d.collected_amount || 0);
-                      const deliveredAmt = Number(d.delivered_amount || 0);
-                      // Prefer delivered_amount if it's non-zero; fall back to total_amount
-                      const authoritative = deliveredAmt > 0 ? deliveredAmt : invoiceDue;
-                      const udhar = Math.round((authoritative - collected) * 100) / 100;
-                      // Credit deliveries always have udhar; non-credit must exceed ₹1 threshold
-                      const isCredit = d.payment_mode === 'credit';
-                      const showUdhar = isCredit ? udhar > 0 : udhar > 1;
-                      return showUdhar ? (
-                        <div className="text-[10px] font-bold text-amber-600 dark:text-amber-400">
-                          Udhar: {formatCurrency(udhar)}
-                        </div>
-                      ) : null;
-                    })()}
-                  </div>
-                ) : canOpen ? (
-                  <ChevronRight className="h-4 w-4 text-surface-400" />
-                ) : null}
-              </button>
+                )}
+              </div>
             );
           })}
+        </div>
+      )}
+
+      {/* ── Inline Edit / Collect Payment Modal (Active Route) ────────── */}
+      {payModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-t-3xl sm:rounded-2xl w-full max-w-sm shadow-2xl overflow-hidden p-4 space-y-3">
+            <div className="flex items-center justify-between border-b border-surface-100 dark:border-surface-700 pb-2">
+              <div>
+                <h3 className="text-sm font-bold text-surface-900 dark:text-white">
+                  {payModal.mode === 'edit' ? 'Edit Route Payment' : 'Collect / Change Payment Mode'}
+                </h3>
+                <p className="text-[11px] text-surface-500 dark:text-surface-400">
+                  {payModal.delivery.party?.name}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPayModal(null)}
+                className="p-1 text-surface-400 hover:text-surface-600 text-sm font-bold cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <div>
+                <label className="text-[11px] font-bold text-surface-700 dark:text-surface-300 block mb-1">
+                  Payment Mode
+                </label>
+                <select
+                  value={payForm.payment_mode}
+                  onChange={(e) => {
+                    setPayFormError('');
+                    setPayForm({ ...payForm, payment_mode: e.target.value as 'cash' | 'cheque' | 'upi' });
+                  }}
+                  className="w-full h-9 px-3 text-xs font-semibold border border-surface-300 dark:border-surface-600 rounded-xl bg-white dark:bg-surface-900 text-surface-900 dark:text-white"
+                >
+                  <option value="cash">💵 Cash</option>
+                  <option value="upi">📲 Online / UPI</option>
+                  <option value="cheque">🧾 Cheque</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-surface-700 dark:text-surface-300 block mb-1">
+                  Amount (₹)
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="1"
+                  value={payForm.amount || ''}
+                  onChange={(e) => setPayForm({ ...payForm, amount: parseFloat(e.target.value) || 0 })}
+                  className="w-full h-9 px-3 text-xs font-bold border border-surface-300 dark:border-surface-600 rounded-xl bg-white dark:bg-surface-900 text-surface-900 dark:text-white"
+                />
+              </div>
+
+              {payForm.payment_mode === 'upi' && (
+                <div>
+                  <label className="text-[11px] font-bold text-orange-700 dark:text-orange-300 block mb-1">
+                    UPI Reference / UTR *
+                  </label>
+                  <input
+                    type="text"
+                    value={payForm.reference_number}
+                    onChange={(e) => setPayForm({ ...payForm, reference_number: e.target.value })}
+                    placeholder="Enter UTR number"
+                    className="w-full h-9 px-3 text-xs font-mono border border-orange-300 dark:border-orange-700 rounded-xl bg-white dark:bg-surface-900 text-surface-900 dark:text-white"
+                  />
+                </div>
+              )}
+
+              {payForm.payment_mode === 'cheque' && (
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[11px] font-bold text-surface-700 dark:text-surface-300 block mb-1">
+                      Cheque # *
+                    </label>
+                    <input
+                      type="text"
+                      value={payForm.cheque_number}
+                      onChange={(e) => setPayForm({ ...payForm, cheque_number: e.target.value })}
+                      className="w-full h-9 px-3 text-xs border border-surface-300 dark:border-surface-600 rounded-xl bg-white dark:bg-surface-900 text-surface-900 dark:text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-bold text-surface-700 dark:text-surface-300 block mb-1">
+                      Bank
+                    </label>
+                    <input
+                      type="text"
+                      value={payForm.cheque_bank}
+                      onChange={(e) => setPayForm({ ...payForm, cheque_bank: e.target.value })}
+                      className="w-full h-9 px-3 text-xs border border-surface-300 dark:border-surface-600 rounded-xl bg-white dark:bg-surface-900 text-surface-900 dark:text-white"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="text-[11px] font-bold text-surface-700 dark:text-surface-300 block mb-1">
+                  Notes
+                </label>
+                <input
+                  type="text"
+                  value={payForm.notes}
+                  onChange={(e) => setPayForm({ ...payForm, notes: e.target.value })}
+                  placeholder="Optional remarks"
+                  className="w-full h-9 px-3 text-xs border border-surface-300 dark:border-surface-600 rounded-xl bg-white dark:bg-surface-900 text-surface-900 dark:text-white"
+                />
+              </div>
+
+              {payFormError && (
+                <div className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+                  {payFormError}
+                </div>
+              )}
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPayModal(null)}
+                  className="flex-1 py-2 rounded-xl border border-surface-300 dark:border-surface-600 text-xs font-bold text-surface-700 dark:text-surface-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={inlinePayMut.isPending}
+                  onClick={() => inlinePayMut.mutate()}
+                  className="flex-1 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {inlinePayMut.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {payModal.mode === 'edit' ? 'Save Changes' : 'Save Payment'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Inline Undo Payment Confirmation Modal (Active Route) ─────── */}
+      {undoTarget && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-t-3xl sm:rounded-2xl w-full max-w-sm shadow-2xl overflow-hidden p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400">
+                <RotateCcw className="h-4 w-4" />
+                <h3 className="text-sm font-bold">Undo Payment?</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUndoTarget(null)}
+                className="p-1 text-surface-400 hover:text-surface-600 text-sm font-bold cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            <p className="text-xs text-surface-600 dark:text-surface-300">
+              Undo <strong>{formatCurrency(undoTarget.payment.amount)}</strong> ({undoTarget.payment.payment_mode.toUpperCase()}) for{' '}
+              <strong>{undoTarget.partyName}</strong>? Outstanding balance will be restored on this route.
+            </p>
+            <input
+              type="text"
+              value={undoReason}
+              onChange={(e) => setUndoReason(e.target.value)}
+              placeholder="Reason (optional)"
+              className="w-full h-9 px-3 text-xs border border-surface-300 dark:border-surface-600 rounded-xl bg-white dark:bg-surface-900 text-surface-900 dark:text-white"
+            />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setUndoTarget(null)}
+                className="flex-1 py-2 rounded-xl border border-surface-300 dark:border-surface-600 text-xs font-bold text-surface-700 dark:text-surface-300 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={inlineUndoMut.isPending}
+                onClick={() => inlineUndoMut.mutate()}
+                className="flex-1 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {inlineUndoMut.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Confirm Undo
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
