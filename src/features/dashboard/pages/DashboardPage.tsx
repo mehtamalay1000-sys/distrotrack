@@ -36,7 +36,19 @@ export function DashboardPage() {
     queryFn: getPayments,
   });
 
-  const recentPayments = allPayments.filter((p) => parseEffectiveDateString(p.payment_date || p.created_at) === todayStr);
+  const recentPayments = allPayments.filter((p) => {
+    if (parseEffectiveDateString(p.payment_date || p.created_at) !== todayStr) return false;
+    if (p.payment_mode === 'cash') return p.status === 'collected' || p.status === 'cleared';
+    if (p.payment_mode === 'cheque') return p.status === 'cleared';
+    if (p.payment_mode === 'upi') {
+      return (
+        (p.status === 'collected' || p.status === 'cleared') &&
+        p.verification_status !== 'pending_verification' &&
+        p.verification_status !== 'rejected'
+      );
+    }
+    return false;
+  });
 
   const now = new Date();
   const currentYear = now.getFullYear();
@@ -221,10 +233,23 @@ export function DashboardPage() {
               </div>
             </div>
             <div className="text-xl font-black text-amber-700 dark:text-amber-300 tracking-tight">
-              {formatCurrency(stats.totalOutstanding)}
+              {formatCurrency(
+                stats.incompleteLedgerPartiesCount > 0
+                  ? stats.currentMonthCreditSales
+                  : stats.totalOutstanding
+              )}
             </div>
-            <div className="mt-1 text-[10px] text-amber-600/90 dark:text-amber-400 font-medium">
-              Authoritative open receivables (≥ ₹0)
+            <div className="mt-1 text-[10px] text-amber-600/90 dark:text-amber-400 font-medium space-y-0.5">
+              <div>
+                {stats.incompleteLedgerPartiesCount > 0
+                  ? `Unpaid credit (legacy ledgers incomplete: ${stats.incompleteLedgerPartiesCount} parties)`
+                  : 'Authoritative open receivables (≥ ₹0)'}
+              </div>
+              {(stats.pendingUpiAmount > 0 || stats.pendingChequesAmount > 0) && (
+                <div className="text-amber-700 dark:text-amber-300 font-semibold">
+                  Pending UPI: {formatCurrency(stats.pendingUpiAmount)} • Pending Chq: {formatCurrency(stats.pendingChequesAmount)}
+                </div>
+              )}
             </div>
           </div>
         </div>

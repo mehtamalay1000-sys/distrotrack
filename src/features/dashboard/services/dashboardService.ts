@@ -23,6 +23,9 @@ export interface DashboardStats {
   currentMonthCreditSales: number;
   monthlyUdhari: number;         // authoritative open unpaid receivables (strictly >= 0)
   pendingCreditAmount: number;  // same as totalOutstanding (strictly >= 0)
+  pendingUpiAmount: number;
+  pendingChequesAmount: number;
+  incompleteLedgerPartiesCount: number;
   monthlyCash: number;
   monthlyCheque: number;
   // Authoritative Profitability & COGS
@@ -282,6 +285,9 @@ export async function getDashboardStats(): Promise<DashboardStats> {
     const currentMonthCreditSales = Number(monthSummaryRes?.credit_sales_created ?? monthSummaryRes?.total_credit ?? 0);
     const monthlyUdhari = totalOutstanding;
     const pendingCreditAmount = totalOutstanding;
+    const pendingUpiAmount = Number(monthSummaryRes?.upi_pending_verification ?? 0);
+    const pendingChequesAmount = Number(monthSummaryRes?.pending_cheques ?? monthSummaryRes?.cheque_pending ?? 0);
+    const incompleteLedgerPartiesCount = Number(monthSummaryRes?.incomplete_ledger_parties_count ?? 0);
     const monthlyCash = Number(monthSummaryRes?.cash_collected ?? monthSummaryRes?.cash ?? 0);
     const monthlyCheque = Number(
       (monthSummaryRes?.cheque_collected ?? 0) +
@@ -325,6 +331,9 @@ export async function getDashboardStats(): Promise<DashboardStats> {
       currentMonthCreditSales,
       monthlyUdhari,
       pendingCreditAmount,
+      pendingUpiAmount,
+      pendingChequesAmount,
+      incompleteLedgerPartiesCount,
       monthlyCash,
       monthlyCheque,
       todayCogs,
@@ -368,6 +377,9 @@ export async function getDashboardStats(): Promise<DashboardStats> {
       currentMonthCreditSales: 0,
       monthlyUdhari: 0,
       pendingCreditAmount: 0,
+      pendingUpiAmount: 0,
+      pendingChequesAmount: 0,
+      incompleteLedgerPartiesCount: 0,
       monthlyCash: 0,
       monthlyCheque: 0,
       todayCogs: 0,

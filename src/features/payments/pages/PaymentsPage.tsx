@@ -315,9 +315,25 @@ export function PaymentsPage() {
     .filter((p) => p.payment_mode === 'cheque' && p.status === 'pending')
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
 
-  const totalUpiVerified = routeFiltered
-    .filter((p) => p.payment_mode === 'upi' && isRealizedPayment(p))
+  const totalUpiBankVerified = routeFiltered
+    .filter(
+      (p) =>
+        p.payment_mode === 'upi' &&
+        (p.status === 'collected' || p.status === 'cleared') &&
+        p.verification_status === 'verified'
+    )
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+
+  const totalUpiHistorical = routeFiltered
+    .filter(
+      (p) =>
+        p.payment_mode === 'upi' &&
+        (p.status === 'collected' || p.status === 'cleared') &&
+        (!p.verification_status || p.verification_status === 'not_required')
+    )
+    .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+
+  const totalUpiVerified = totalUpiBankVerified + totalUpiHistorical;
 
   const totalUpiPending = routeFiltered
     .filter((p) => isUpiPendingVerif(p))
@@ -469,7 +485,10 @@ export function PaymentsPage() {
             {formatCurrency(totalChequeCleared + totalUpiVerified)}
           </div>
           <div className="text-[10px] text-surface-400 mt-0.5 space-y-0.5">
-            <div>Cleared Cheque: {formatCurrency(totalChequeCleared)} • Verified UPI: {formatCurrency(totalUpiVerified)}</div>
+            <div>
+              Cleared Cheque: {formatCurrency(totalChequeCleared)} • Bank-Verified UPI: {formatCurrency(totalUpiBankVerified)}
+              {totalUpiHistorical > 0 && ` • Historical UPI (Unverified): ${formatCurrency(totalUpiHistorical)}`}
+            </div>
             {(totalUpiPending > 0 || totalChequePending > 0) && (
               <div className="text-amber-600 dark:text-amber-400 font-semibold">
                 Pending UPI Verif: {formatCurrency(totalUpiPending)} • Pending Chq: {formatCurrency(totalChequePending)}
