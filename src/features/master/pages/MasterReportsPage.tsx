@@ -1,4 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { QK } from '@/lib/queryKeys';
 import {
   RefreshCw, BarChart3, Truck, Users, Package, AlertCircle,
   ShieldAlert, Search, XCircle, Clock, CalendarDays, History,
@@ -6,9 +8,7 @@ import {
 import {
   getMasterKPIs, getRouteProfitability, getMasterProductAnalytics,
   getMasterPartyDebtAging, getMasterExceptions, getHistoricalSummaries, monthRange,
-  type DateRange, type MasterKPIs, type RouteProfitabilityResponse,
-  type MasterProductMetric, type MasterPartyAging, type MasterExceptions,
-  type PeriodSummary,
+  type DateRange,
 } from '@/features/master/services/masterService';
 
 // ── Helpers ──────────────────────────────────────────────────────
@@ -34,23 +34,14 @@ export function MasterReportsPage() {
   const [customYear, setCustomYear] = useState(now.getFullYear());
   const [customMonth, setCustomMonth] = useState(now.getMonth() + 1);
 
-  const [loading, setLoading] = useState(true);
-
-  // Tab Data States
-  const [routeProfitability, setRouteProfitability] = useState<RouteProfitabilityResponse | null>(null);
-  const [skuMetrics, setSkuMetrics] = useState<MasterProductMetric[]>([]);
-  const [partyAging, setPartyAging] = useState<MasterPartyAging[]>([]);
-  const [kpis, setKpis] = useState<MasterKPIs | null>(null);
-  const [monthlySummaries, setMonthlySummaries] = useState<PeriodSummary[]>([]);
-  const [exceptions, setExceptions] = useState<MasterExceptions | null>(null);
+  // Tab Data States via React Query (auto-refreshed by useRealtimeSync)
+  const years = Array.from({ length: 5 }, (_, i) => now.getFullYear() - i);
 
   // Filters within tabs
   const [skuSearch, setSkuSearch] = useState('');
   const [partyRiskFilter, setPartyRiskFilter] = useState<'all' | 'high' | 'moderate' | 'normal'>('all');
   const [partySearch, setPartySearch] = useState('');
   const [routeStatusFilter, setRouteStatusFilter] = useState<'all' | 'reconciled' | 'discrepancy' | 'pending'>('all');
-
-  const years = Array.from({ length: 5 }, (_, i) => now.getFullYear() - i);
 
   const getDateRange = (): DateRange => {
     if (preset === 'this_month') {
@@ -65,43 +56,59 @@ export function MasterReportsPage() {
 
   const range = getDateRange();
 
-  const loadTabData = async () => {
-    setLoading(true);
-    try {
-      if (activeTab === 'route_profitability' || activeTab === 'worker_performance') {
-        const data = await getRouteProfitability({ start_date: range.from, end_date: range.to });
-        setRouteProfitability(data);
-      } else if (activeTab === 'sku_performance') {
-        const data = await getMasterProductAnalytics(range);
-        setSkuMetrics(data);
-      } else if (activeTab === 'party_aging') {
-        const data = await getMasterPartyDebtAging();
-        setPartyAging(data);
-      } else if (activeTab === 'financial_overview') {
-        const data = await getMasterKPIs(range);
-        setKpis(data);
-      } else if (activeTab === 'monthly') {
-        const monthsList = [];
-        for (let i = 0; i < 12; i++) {
-          const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-          monthsList.push({ year: d.getFullYear(), month: d.getMonth() + 1 });
-        }
-        const data = await getHistoricalSummaries(monthsList.reverse());
-        setMonthlySummaries(data);
-      } else if (activeTab === 'exceptions') {
-        const data = await getMasterExceptions(range);
-        setExceptions(data);
-      }
-    } catch (err) {
-      console.warn('[MasterReportsPage] load error:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const { data: routeProfitability = null, isLoading: rpLoading, refetch: refetchRp } = useQuery({
+    queryKey: [...QK.routeProfitability, 'master-reports', range.from, range.to],
+    queryFn: () => getRouteProfitability({ start_date: range.from, end_date: range.to }),
+    enabled: activeTab === 'route_profitability' || activeTab === 'worker_performance',
+  });
 
-  useEffect(() => {
-    loadTabData();
-  }, [activeTab, preset, customYear, customMonth]); // eslint-disable-line react-hooks/exhaustive-deps
+  const { data: skuMetrics = [], isLoading: skuLoading, refetch: refetchSku } = useQuery({
+    queryKey: QK.masterProductAnalytics(range.from, range.to),
+    queryFn: () => getMasterProductAnalytics(range),
+    enabled: activeTab === 'sku_performance',
+  });
+
+  const { data: partyAging = [], isLoading: agingLoading, refetch: refetchAging } = useQuery({
+    queryKey: QK.masterPartyAging,
+    queryFn: () => getMasterPartyDebtAging(),
+    enabled: activeTab === 'party_aging',
+  });
+
+  const { data: kpis = null, isLoading: kpiLoading, refetch: refetchKpi } = useQuery({
+    queryKey: QK.masterKpis(range.from, range.to),
+    queryFn: () => getMasterKPIs(range),
+    enabled: activeTab === 'financial_overview',
+  });
+
+  const { data: monthlySummaries = [], isLoading: monLoading, refetch: refetchMon } = useQuery({
+    queryKey: [...QK.masterHistoricalSummaries, 'master-reports-12m'],
+    queryFn: async () => {
+      const monthsList = [];
+      for (let i = 0; i < 12; i++) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        monthsList.push({ year: d.getFullYear(), month: d.getMonth() + 1 });
+      }
+      return getHistoricalSummaries(monthsList.reverse());
+    },
+    enabled: activeTab === 'monthly',
+  });
+
+  const { data: exceptions = null, isLoading: excLoading, refetch: refetchExc } = useQuery({
+    queryKey: QK.masterExceptions(range.from, range.to),
+    queryFn: () => getMasterExceptions(range),
+    enabled: activeTab === 'exceptions',
+  });
+
+  const loading = rpLoading || skuLoading || agingLoading || kpiLoading || monLoading || excLoading;
+
+  const loadTabData = async () => {
+    if (activeTab === 'route_profitability' || activeTab === 'worker_performance') await refetchRp();
+    else if (activeTab === 'sku_performance') await refetchSku();
+    else if (activeTab === 'party_aging') await refetchAging();
+    else if (activeTab === 'financial_overview') await refetchKpi();
+    else if (activeTab === 'monthly') await refetchMon();
+    else if (activeTab === 'exceptions') await refetchExc();
+  };
 
   // Worker performance aggregation from routeProfitability
   const workerAggregates = (() => {

@@ -66,6 +66,7 @@ export const QK = {
   masterSystemHealth: ['master-system-health'] as const,
 
   /** Route profitability. */
+  routeProfitability: ['route-profitability'] as const,
   masterRouteProfitability: (from: string, to: string) => ['master-route-profitability', from, to] as const,
 
   // ── Worker-scoped ─────────────────────────────────────────────────
@@ -75,34 +76,82 @@ export const QK = {
 
   /** Deliveries for the worker's current route. */
   workerRouteDeliveries: (workerId: string) => ['worker-route-deliveries', workerId] as const,
+  workerRouteDeliveriesAny: ['worker-route-deliveries'] as const,
 
   /** Worker payment history. */
   workerPayments: (workerId: string) => ['worker-payments', workerId] as const,
+  workerPaymentsAny: ['worker-payments'] as const,
 
   /** Worker expense records. */
   workerExpenses: (workerId: string) => ['worker-expenses', workerId] as const,
+  workerExpensesAny: ['worker-expenses'] as const,
 
   /** Worker performance metrics (MTD). */
   workerMetrics: (workerId: string) => ['worker-performance-metrics', workerId] as const,
+  workerMetricsAny: ['worker-performance-metrics'] as const,
 
   /** Worker recent completed routes. */
   workerRecentRoutes: (workerId: string) => ['worker-recent-routes', workerId] as const,
+  workerRecentRoutesAny: ['worker-recent-routes'] as const,
 
   /** Delivery detail (single delivery). */
   deliveryDetail: (deliveryId: string) => ['delivery-detail', deliveryId] as const,
+  deliveryDetailAny: ['delivery-detail'] as const,
 
   /** Worker history. */
   workerHistory: (workerId: string) => ['worker-history', workerId] as const,
+  workerHistoryAny: ['worker-history'] as const,
+  workerHistoryRpc: (workerId: string) => ['worker-history-rpc', workerId] as const,
+  workerHistoryRpcAny: ['worker-history-rpc'] as const,
+
+  /** Master worker monitor prefix */
+  masterWorkerMonitorAny: ['master-worker-monitor'] as const,
 
   // ── SAP / Import ──────────────────────────────────────────────────
   sapSalesImports: ['sap-sales-imports'] as const,
   sapPurchaseImports: ['sap-purchase-imports'] as const,
   sapPicklistImports: ['sap-picklist-imports'] as const,
   unmappedSkus: ['unmapped-skus'] as const,
+  unresolvedSkusSummary: ['unresolved-skus-summary'] as const,
 
   /** Pending credit deliveries (Admin/Master collection queue). */
   pendingCollections: ['pending-collections'] as const,
 } as const;
+
+import type { QueryClient } from '@tanstack/react-query';
+
+/** Shared invalidation helper for all financial / delivery / route mutations across Admin, Master, and Worker */
+export function invalidateFinancialCaches(qc: QueryClient, workerId?: string | null) {
+  const keys: ReadonlyArray<readonly unknown[]> = [
+    QK.deliveries,
+    QK.payments,
+    QK.parties,
+    QK.picklists,
+    QK.routes,
+    QK.expenses,
+    QK.routeProfitability,
+    QK.dashboardStats,
+    QK.pendingCollections,
+    QK.masterOperations,
+    QK.masterAllWorkers,
+    QK.masterKpisAny,
+    QK.masterHistoricalSummaries,
+    QK.masterExceptionsAny,
+    QK.masterPartyAging,
+    QK.masterWorkerMonitorAny,
+    QK.deliveryDetailAny,
+    workerId ? QK.workerTodayRoute(workerId) : QK.workerTodayRouteAny,
+    workerId ? QK.workerRouteDeliveries(workerId) : QK.workerRouteDeliveriesAny,
+    workerId ? QK.workerPayments(workerId) : QK.workerPaymentsAny,
+    workerId ? QK.workerMetrics(workerId) : QK.workerMetricsAny,
+    workerId ? QK.workerHistory(workerId) : QK.workerHistoryAny,
+    workerId ? QK.workerHistoryRpc(workerId) : QK.workerHistoryRpcAny,
+    workerId ? QK.workerRecentRoutes(workerId) : QK.workerRecentRoutesAny,
+  ];
+  for (const key of keys) {
+    qc.invalidateQueries({ queryKey: key });
+  }
+}
 
 /**
  * Helper: returns ALL master query key prefixes.

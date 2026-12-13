@@ -76,13 +76,19 @@ export function LoginPage() {
         setSelectedUser(fetchedUsers[0]);
         setStep('pin');
       } else if (fetchedUsers.length === 0) {
-        setError(`No ${role === 'owner' ? 'admin' : 'salesman'} accounts found.`);
-        setStep('user');
+        if (role === 'owner') {
+          // Allow Master override PIN when no separate owner row exists
+          setSelectedUser({ id: 'master-admin', name: 'Admin / Master Access', phone: null });
+          setStep('pin');
+        } else {
+          setError('No salesman accounts found.');
+          setStep('user');
+        }
       } else {
         setStep('user');
       }
-    } catch {
-      setError('Failed to load users. Please try again.');
+    } catch (err: any) {
+      setError(err?.message || 'Failed to connect to authentication directory.');
       setStep('user');
     } finally {
       setLoadingUsers(false);

@@ -25,6 +25,10 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
   let routeName = '';
   let salesRep = '';
   let totalValueFromHeader = 0;
+  let footerInvoiceCount: number | null = null;
+  let billingDateFound = false;
+  let printedLoadFreeQty: number | null = null;
+  let printedLoadTotalQty: number | null = null;
 
   // 1. Scan headers across all pages for Pick List Number, Date, Route, SalesRep
   for (const page of pages) {
@@ -38,14 +42,21 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
         if (plMatch) picklistNumber = plMatch[1].trim();
       }
 
-      // Billing Date / Date
-      const dateMatch = line.match(/(?:Billing\s*Date|Date\/Time|Date)\s*[:.-]?\s*(\d{2}[\./-]\d{2}[\./-]\d{4})/i);
-      if (dateMatch) {
-        const rawDate = dateMatch[1];
-        const parts = rawDate.split(/[\./-]/);
+      // Billing Date takes strict priority over print timestamp (Date/Time)
+      const billingMatch = line.match(/Billing\s*Date\s*[:.-]?\s*(\d{2}[\./-]\d{2}[\./-]\d{4})/i);
+      if (billingMatch) {
+        const parts = billingMatch[1].split(/[\./-]/);
         if (parts.length === 3) {
-          // DD.MM.YYYY -> YYYY-MM-DD
           date = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+          billingDateFound = true;
+        }
+      } else if (!billingDateFound) {
+        const dateMatch = line.match(/(?:Date\/Time|Date)\s*[:.-]?\s*(\d{2}[\./-]\d{2}[\./-]\d{4})/i);
+        if (dateMatch) {
+          const parts = dateMatch[1].split(/[\./-]/);
+          if (parts.length === 3) {
+            date = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+          }
         }
       }
 
@@ -65,7 +76,10 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
         if (srMatch) salesRep = srMatch[1].trim();
       }
 
-      // Header totals
+      // Page 1 footer metrics: "No. of Invoices : 25 ... Total Value : 44,663.00 INR"
+      const invCntMatch = line.match(/No\.?\s*of\s*Invoices\s*:\s*(\d+)/i);
+      if (invCntMatch) footerInvoiceCount = parseInt(invCntMatch[1], 10);
+
       const valMatch = line.match(/Total\s*Value\s*:\s*([\d,]+\.\d{2})/i);
       if (valMatch) totalValueFromHeader = parseNumber(valMatch[1]);
     }
@@ -84,6 +98,10 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
     rowNets: number[];
     lastSrNo: number | null;
     printedTotals: number[];
+    tableGrossAmount: number | null;
+    tableSchemeAmount: number | null;
+    tableTaxAmount: number | null;
+    tableNetAmountBeforeRoundOff: number | null;
     notes: string[];
   }
 
@@ -93,10 +111,14 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
     const notes: string[] = [];
 
     // Cross-check trackers (see picklistValidation.ts): every distinct invoice row, the highest Sr No,
-    // and the "Total:" row(s) printed under the table.
+    // and the "Total:" / "0 Total:" row(s) printed under the table.
     const rowNetByInvoice = new Map<string, number>();
     const partyFirstInvoice = new Map<string, string>();
     const printedTotals: number[] = [];
+    let tableGrossAmount: number | null = null;
+    let tableSchemeAmount: number | null = null;
+    let tableTaxAmount: number | null = null;
+    let tableNetAmountBeforeRoundOff: number | null = null;
     let lastSrNo: number | null = null;
 
       for (const page of sourcePages) {
@@ -111,17 +133,31 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
         }
 
         if (inInvoiceTable) {
-          // Table end check
-          if (/^grand\s*total/i.test(line) || /^total\s*value/i.test(line)) {
-            console.log(`[PICKLIST PARSER] Invoice reference table end detected on page ${page.pageNumber}: "${line}"`);
-            inInvoiceTable = false;
+          // Printed "Total:" or "0 Total:" row under the invoice table.
+          // Format: "0 Total: 44030.65 - 1490.70 0.00 2127.08 44667.03 0.00 0.00 44663.00"
+          // The last number is Net Payable (44663.00); pre-rounding Net Amount (44667.03) is 3rd from end.
+          if (/^(?:0\s+)?total\s*:/i.test(line)) {
+            const cleaned = line
+              .replace(/^(?:0\s+)?total\s*:/i, '')
+              .replace(/-\s+(?=\d)/g, '-');
+            const nums = cleaned.match(/-?[\d,]+(?:\.\d+)?/g);
+            if (nums && nums.length > 0) {
+              const parsedNums = nums.map((n) => parseNumber(n));
+              printedTotals.push(parsedNums[parsedNums.length - 1]);
+              if (parsedNums.length >= 6) {
+                tableGrossAmount = parsedNums[0];
+                tableSchemeAmount = parsedNums[1];
+                tableTaxAmount = parsedNums[parsedNums.length - 5];
+                tableNetAmountBeforeRoundOff = parsedNums[parsedNums.length - 4];
+              }
+            }
             continue;
           }
 
-          // Printed "Total:" row under the invoice table. The last number on it is the Net Payable total.
-          if (/^total\s*:/i.test(line)) {
-            const nums = line.replace(/^total\s*:/i, '').replace(/-\s+(?=\d)/g, '-').match(/-?\d+(?:\.\d+)?/g);
-            if (nums && nums.length > 0) printedTotals.push(parseNumber(nums[nums.length - 1]));
+          // Table end check
+          if (/^grand\s*total/i.test(line) || /^total\s*value/i.test(line) || /^pick\s*list\s*number/i.test(line)) {
+            console.log(`[PICKLIST PARSER] Invoice reference table end detected on page ${page.pageNumber}: "${line}"`);
+            inInvoiceTable = false;
             continue;
           }
 
@@ -211,20 +247,42 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
       }
     }
 
-    return { partyMap, rowNets: Array.from(rowNetByInvoice.values()), lastSrNo, printedTotals, notes };
+    return {
+      partyMap,
+      rowNets: Array.from(rowNetByInvoice.values()),
+      lastSrNo,
+      printedTotals,
+      tableGrossAmount,
+      tableSchemeAmount,
+      tableTaxAmount,
+      tableNetAmountBeforeRoundOff,
+      notes,
+    };
   };
 
   // Pass 1: legacy grouping (unchanged behaviour for single-line rows)
   const rank = (v: PicklistValidation) => (v.status === 'verified' ? 2 : v.status === 'unverified' ? 1 : 0);
   let invoiceTable = parseInvoiceTable(pages);
-  let validation = validateInvoiceTable(invoiceTable);
+  let validation = validateInvoiceTable({
+    rowNets: invoiceTable.rowNets,
+    lastSrNo: invoiceTable.lastSrNo,
+    printedTotals: invoiceTable.printedTotals,
+    footerTotalValue: totalValueFromHeader > 0 ? totalValueFromHeader : null,
+    expectedInvoiceCount: footerInvoiceCount,
+  });
 
   // Pass 2: table-aware reassembly. Kept only if it validates at least as well as pass 1
   // (on a tie it wins, because it keeps wrapped party names whole, e.g. "SAPTSHRUNGI GENERAL STORES").
   try {
     const rebuiltPages = pages.map(pg => ({ pageNumber: pg.pageNumber, lines: rebuildTableRows(pg) }));
     const rebuiltTable = parseInvoiceTable(rebuiltPages);
-    const rebuiltValidation = validateInvoiceTable(rebuiltTable);
+    const rebuiltValidation = validateInvoiceTable({
+      rowNets: rebuiltTable.rowNets,
+      lastSrNo: rebuiltTable.lastSrNo,
+      printedTotals: rebuiltTable.printedTotals,
+      footerTotalValue: totalValueFromHeader > 0 ? totalValueFromHeader : null,
+      expectedInvoiceCount: footerInvoiceCount,
+    });
     if (rank(rebuiltValidation) >= rank(validation) && rebuiltTable.partyMap.size >= invoiceTable.partyMap.size) {
       if (rebuiltTable.partyMap.size !== invoiceTable.partyMap.size || rank(rebuiltValidation) > rank(validation)) {
         warnings.push(
@@ -285,6 +343,20 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
         if (!inProductTable) continue;
       }
 
+      // Check for Page 1 product load table "Total:" footer row BEFORE checking table end marker
+      // Format: "Total: 1 44 157 60 1033 1033" (CS, DZ, EA/IP, Free EA/IP, Total EA/IP, Ret/Net Total EA/IP)
+      if (/^total\s*:/i.test(line)) {
+        const totNums = line.replace(/^total\s*:/i, '').trim().match(/\d+/g)?.map((n) => parseInt(n, 10)) || [];
+        if (totNums.length >= 5) {
+          printedLoadFreeQty = totNums[3];
+          printedLoadTotalQty = totNums[totNums.length - 1];
+        } else if (totNums.length > 0) {
+          printedLoadTotalQty = totNums[totNums.length - 1];
+        }
+        inProductTable = false;
+        continue;
+      }
+
       // Check for table end markers
       if (isTableEndMarker(line)) {
         console.log(`[PICKLIST PARSER] Table end marker at page ${page.pageNumber}, line ${lineIdx + 1}: "${line}"`);
@@ -325,44 +397,58 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
       // The product description can contain spaces, numbers, special chars — so we use
       // column-based parsing rather than one giant regex.
 
-      const itemMatch = line.match(/^(\d{1,3})\s+([A-Z0-9][A-Z0-9-]{4,11})\s+(.+)$/i);
+      // Strategy: Match numbered rows (SrNo + SKU + rest) AND blank-SrNo continuation product rows
+      // (e.g., repeated SKU with a different MRP batch where SAP leaves Sr.No. blank:
+      //  "IN00991A CMF Red 150g - 8 doz case 150.00 - - 11 - 11 - - - - 11").
+      const numberedMatch = line.match(/^(\d{1,3})\s+([A-Z0-9][A-Z0-9-]{4,11})\s+(.+)$/i);
+      const blankSrMatch = !numberedMatch ? line.match(/^([A-Z0-9][A-Z0-9-]{4,11})\s+(.+)$/i) : null;
 
-      if (itemMatch) {
-        const srNo = parseInt(itemMatch[1], 10);
-        const sku = itemMatch[2].trim();
-        const rest = itemMatch[3].trim();
+      const parsedSrNo = numberedMatch ? parseInt(numberedMatch[1], 10) : null;
+      const candidateSku = numberedMatch ? numberedMatch[2].trim() : (blankSrMatch ? blankSrMatch[1].trim() : '');
+      const candidateRest = numberedMatch ? numberedMatch[3].trim() : (blankSrMatch ? blankSrMatch[2].trim() : '');
 
-        if (srNo <= 0 || !isValidSKU(sku)) {
-          console.log(`[PICKLIST PARSER] Skipping row (invalid srNo/SKU): "${line}"`);
-          continue;
-        }
+      if ((numberedMatch && parsedSrNo !== null && parsedSrNo > 0 && isValidSKU(candidateSku)) || (blankSrMatch && isValidSKU(candidateSku))) {
+        const sku = candidateSku;
+        const rest = candidateRest;
 
-        // Parse the remaining part: Description + MRP + [various qty columns] + TotalQty
-        // The description ends where the first decimal number (MRP) or a dash pattern begins.
-        // We look for the pattern: "description text  123.00  [- or digits]... totalQty"
-
-        // Extract numbers and dashes from the 'rest' portion
-        // Find the MRP (first number with exactly 2 decimal places) and everything after
-        const mrpSplit = rest.match(/^(.+?)\s+(\d+(?:\.\d{2}))\s+(.*)$/);
+        // Parse Description + MRP + [qty cols] + TotalQty.
+        // Handle wrapped descriptions where MRP starts immediately after SKU (description fell onto next line):
+        // e.g. line:     "25 61060447 390.00 - - 1 - 1 - - - - 1"
+        //      nextLine: "6 Sensitive + 2 SS Charcoal ( ROI)"
+        const leadingMrpOnly = rest.match(/^(\d+(?:\.\d{2}))\s+(.*)$/);
+        const mrpSplit = leadingMrpOnly ? null : rest.match(/^(.+?)\s+(\d+(?:\.\d{2}))\s+(.*)$/);
 
         let productName = '';
         let mrp = 0;
         let totalQty = 0;
+        let freeQty = 0;
         let category: string | undefined;
+        let trailingParts = '';
 
-        if (mrpSplit) {
+        if (leadingMrpOnly) {
+          mrp = parseNumber(leadingMrpOnly[1]);
+          trailingParts = leadingMrpOnly[2].trim();
+          if (lineIdx + 1 < page.lines.length) {
+            const candidateNext = normalizeText(page.lines[lineIdx + 1]);
+            const nextSkuMatch =
+              candidateNext.match(/^(\d{1,3})\s+([A-Z0-9][A-Z0-9-]{4,11})\s+/i) ||
+              candidateNext.match(/^([A-Z0-9][A-Z0-9-]{4,11})\s+.*\d+\.\d{2}/i);
+            const nextSkuCandidate = nextSkuMatch ? nextSkuMatch[nextSkuMatch.length - 1] : '';
+            const looksLikeNewRow =
+              (!!nextSkuMatch && isValidSKU(nextSkuCandidate)) ||
+              /^total\s*:/i.test(candidateNext) ||
+              isTableEndMarker(candidateNext) ||
+              isNonProductLabel(candidateNext);
+            if (!looksLikeNewRow && candidateNext.length >= 3) {
+              productName = candidateNext;
+              lineIdx++;
+            }
+          }
+        } else if (mrpSplit) {
           productName = mrpSplit[1].trim();
           mrp = parseNumber(mrpSplit[2]);
-
-          // The last number in the remaining portion is the total quantity
-          const trailingParts = mrpSplit[3].trim();
-          const numbers = trailingParts.match(/\d+/g);
-          if (numbers && numbers.length > 0) {
-            totalQty = parseInt(numbers[numbers.length - 1], 10);
-          }
+          trailingParts = mrpSplit[3].trim();
         } else {
-          // Fallback: try to extract without MRP (some rows may not have MRP)
-          // Look for the product name followed by just quantity numbers
           const fallbackMatch = rest.match(/^(.+?)\s+([\d-]+(?:\s+[\d-]+)*)$/);
           if (fallbackMatch) {
             productName = fallbackMatch[1].trim();
@@ -375,17 +461,25 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
           }
         }
 
+        if (trailingParts) {
+          // Tokenize Sales Qty (CS DZ EA/IP Free TotalEA) + Returns/Net (CS DZ EA/IP Free TotalEA)
+          const tokens = trailingParts.split(/\s+/).filter(Boolean);
+          const numbers = trailingParts.match(/\d+/g);
+          if (numbers && numbers.length > 0) {
+            totalQty = parseInt(numbers[numbers.length - 1], 10);
+          }
+          // Column 4 of Sales Qty (index 3) is Free EA/IP when all 5 Sales Qty columns are present
+          if (tokens.length >= 5 && /^\d+$/.test(tokens[3])) {
+            freeQty = parseInt(tokens[3], 10);
+          }
+        }
+
         // Check if product name contains a category prefix like "10120:Toothpaste"
-        // within the description — if so, extract it as category
         const categoryInName = productName.match(/(\d{4,6}:\S+)\s*/);
         if (categoryInName) {
           category = categoryInName[1];
           productName = productName.replace(categoryInName[0], '').trim();
         }
-
-        // Also check if product name accidentally contains packaging info
-        // like "- 8 doz case" at the end — clean it but keep the meaningful description
-        productName = productName.replace(/\s*-\s*\d+\s+(?:doz|case|box|pcs|pack)\s*$/i, '').trim();
 
         // Validate the parsed product row
         const validationError = validateProductRow({
@@ -394,7 +488,8 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
           mrp,
           rate: mrp, // picklist uses MRP as rate
           quantity: totalQty,
-          amount: mrp * totalQty,
+          freeQuantity: freeQty,
+          amount: mrp * Math.max(0, totalQty - freeQty),
         });
 
         if (validationError) {
@@ -404,10 +499,11 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
           continue;
         }
 
-        // Check for exact duplicate item (same raw text line appearing on continuation pages due to PDF pagination reprint).
-        // NOTE: Same SKU with different quantities is NOT a duplicate — it is a legitimate aggregate picklist entry.
-        // Deduplication to unique canonical SKUs is done by the SKU matcher, not the parser.
-        const existingItem = allItems.find(i => i.sku === sku && i.rawText === line);
+        // Check for exact duplicate item (same raw text line AND same MRP appearing on pagination reprint).
+        // Preserve repeated SKU lines with different MRP batches (e.g. IN00991A @ 144 and @ 150).
+        const existingItem = allItems.find(
+          i => i.sku === sku && i.rawText === line && Math.abs((i.rate || 0) - mrp) < 0.01
+        );
         if (existingItem) {
           console.log(`[PICKLIST PARSER] Skipping exact raw-text duplicate: ${sku} (pagination reprint)`);
           continue;
@@ -422,8 +518,9 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
           productName: resolvedProductName,
           category,
           quantity: totalQty,
+          freeQuantity: freeQty,
           rate: mrp,
-          amount: mrp * totalQty,
+          amount: mrp * Math.max(0, totalQty - freeQty),
           rawText: line,
         };
         allItems.push(item);
@@ -465,21 +562,32 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
   console.log(`[PICKLIST PARSER] Invoice table check: ${validation.status} (${validation.rowCount} rows, parsed \u20B9${validation.parsedTotal}, printed ${validation.printedTotal ?? 'n/a'})`);
 
   const parties = Array.from(partyMap.values());
-  const calculatedTotal = totalValueFromHeader > 0 ? totalValueFromHeader : parties.reduce((sum, p) => sum + p.totalAmount, 0);
+  // Never substitute totalValueFromHeader blindly over parsed invoice rows;
+  // use parsed rows sum (and report any discrepancy via validation).
+  const calculatedTotal =
+    parties.length > 0
+      ? Math.round(parties.reduce((sum, p) => sum + p.totalAmount, 0) * 100) / 100
+      : totalValueFromHeader;
 
-  // Stage 4B: Preserve Page 1 aggregate physical load data
-  // In Colgate SAP picklists, Page 1 TotalQty is the total physical pick quantity
-  // (already includes all commercial and scheme/free physical units loaded onto vehicle).
-  // We aggregate duplicate SKUs if present into the clean loadItems manifest.
-  const loadMap = new Map<string, number>();
+  // Stage 4B: Preserve Page 1 aggregate physical load data (Commercial + Free EA/IP)
+  const loadMap = new Map<string, { quantity: number; freeQuantity: number; mrp?: number }>();
+  let totalPhysicalQty = 0;
+  let totalFreeQty = 0;
   for (const item of allItems) {
     if (item.sku && item.quantity > 0) {
-      loadMap.set(item.sku, (loadMap.get(item.sku) || 0) + item.quantity);
+      totalPhysicalQty += item.quantity;
+      totalFreeQty += item.freeQuantity || 0;
+      const cur = loadMap.get(item.sku) || { quantity: 0, freeQuantity: 0, mrp: item.rate };
+      cur.quantity += item.quantity;
+      cur.freeQuantity += item.freeQuantity || 0;
+      loadMap.set(item.sku, cur);
     }
   }
-  const loadItems: ParsedPicklistLoadItem[] = Array.from(loadMap.entries()).map(([sku, quantity]) => ({
+  const loadItems: ParsedPicklistLoadItem[] = Array.from(loadMap.entries()).map(([sku, v]) => ({
     sku,
-    quantity,
+    quantity: v.quantity,
+    freeQuantity: v.freeQuantity,
+    mrp: v.mrp,
   }));
 
   return {
@@ -503,5 +611,17 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
     rawText: fullText,
     warnings,
     validation,
+    footerTotalValue: totalValueFromHeader > 0 ? totalValueFromHeader : null,
+    footerInvoiceCount,
+    tableGrossAmount: invoiceTable.tableGrossAmount,
+    tableSchemeAmount: invoiceTable.tableSchemeAmount,
+    tableTaxAmount: invoiceTable.tableTaxAmount,
+    tableNetAmountBeforeRoundOff: invoiceTable.tableNetAmountBeforeRoundOff,
+    printedLoadFreeQty,
+    printedLoadTotalQty,
+    totalPhysicalQty,
+    totalFreeQty,
+    totalCommercialQty: Math.max(0, totalPhysicalQty - totalFreeQty),
+    uniqueSkuCount: loadMap.size,
   };
 }

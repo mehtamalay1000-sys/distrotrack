@@ -46,6 +46,7 @@ export function WorkerDashboard() {
   const [showCollectModal, setShowCollectModal] = useState(false);
   const [collectionMode, setCollectionMode] = useState<PaymentMode>('cash');
   const [collectionAmount, setCollectionAmount] = useState<number>(0);
+  const [collectionRef, setCollectionRef] = useState<string>('');
   const [collectionNotes, setCollectionNotes] = useState<string>('');
   const [isSubmittingCollection, setIsSubmittingCollection] = useState(false);
 
@@ -91,6 +92,7 @@ export function WorkerDashboard() {
     setCollectingItem(item);
     setCollectionAmount(Number(item.amount || 0));
     setCollectionMode('cash');
+    setCollectionRef('');
     setCollectionNotes('');
     setShowCollectModal(true);
   };
@@ -115,6 +117,14 @@ export function WorkerDashboard() {
       toast.error('Please enter a valid collected amount');
       return;
     }
+    if (collectionMode === 'upi' && !collectionRef.trim()) {
+      toast.error('UPI Reference / UTR number is required for online payments');
+      return;
+    }
+    if (collectionMode === 'cheque' && !collectionRef.trim()) {
+      toast.error('Cheque number is required for cheque payments');
+      return;
+    }
     setIsSubmittingCollection(true);
     try {
       await recordPartyPayment({
@@ -122,26 +132,38 @@ export function WorkerDashboard() {
         amount: collectionAmount,
         payment_mode: collectionMode,
         delivery_id: collectingItem.delivery_id || undefined,
+        invoice_id: collectingItem.invoice_id || undefined,
+        picklist_id: collectingItem.picklist_id || undefined,
+        route_id: collectingItem.route_id || undefined,
         worker_id: workerId || undefined,
-        reference_number: collectionNotes || undefined,
-        notes: `Collected by ${workerName || 'Salesman'}${collectionNotes ? ` - ${collectionNotes}` : ''}`,
+        reference_number: collectionMode === 'upi' ? collectionRef.trim() : undefined,
+        cheque_number: collectionMode === 'cheque' ? collectionRef.trim() : undefined,
+        notes: `Collected by ${workerName || 'Salesman'}${collectionNotes.trim() ? ` - ${collectionNotes.trim()}` : ''}`,
       });
 
       addNotification({
         recipient_role: 'admin',
         title: 'Credit Payment Collected by Salesman',
-        message: `${workerName || 'Salesman'} collected ${formatCurrency(collectionAmount)} (${collectionMode.toUpperCase()}) from ${collectingItem.party?.name || 'Party'}. Ready for admin review/settlement.`,
+        message: `${workerName || 'Salesman'} collected ${formatCurrency(collectionAmount)} (${collectionMode.toUpperCase()}) from ${collectingItem.party?.name || 'Party'}.`,
         type: 'payment',
         link: '/admin/payments',
       });
 
-      toast.success(`Collected ${formatCurrency(collectionAmount)} successfully!`);
+      toast.success(
+        collectionMode === 'upi'
+          ? `UPI ₹${collectionAmount.toFixed(2)} recorded (Pending Verification)!`
+          : `Collected ${formatCurrency(collectionAmount)} successfully!`
+      );
       setShowCollectModal(false);
       setCollectingItem(null);
       qc.invalidateQueries({ queryKey: ['worker-pending-credit'] });
       qc.invalidateQueries({ queryKey: QK.payments });
+      qc.invalidateQueries({ queryKey: ['worker-payments'] });
+      qc.invalidateQueries({ queryKey: QK.deliveries });
+      qc.invalidateQueries({ queryKey: QK.parties });
+      qc.invalidateQueries({ queryKey: QK.pendingCollections });
       qc.invalidateQueries({ queryKey: ['worker-performance-metrics'] });
-      qc.invalidateQueries({ queryKey: ['worker-today-route'] });
+      qc.invalidateQueries({ queryKey: QK.workerTodayRouteAny });
     } catch (err: any) {
       toast.error(err.message || 'Failed to record payment collection');
     } finally {
@@ -654,7 +676,7 @@ export function WorkerDashboard() {
                       <div>
                         <div className="text-xs font-bold text-surface-900 dark:text-white">{r.name}</div>
                         <div className="text-[10px] text-surface-500 dark:text-surface-400">
-                          {r.date} • {r.partiesCount} parties
+                          {r.date} • {r.completedParties}/{r.partiesCount} parties
                         </div>
                       </div>
                     </div>
@@ -664,18 +686,27 @@ export function WorkerDashboard() {
                   </div>
                   <div className="grid grid-cols-3 gap-1.5 text-center">
                     <div className="p-1.5 rounded-lg bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700">
-                      <div className="text-[9px] text-surface-500 uppercase font-semibold">Sales</div>
+                      <div className="text-[9px] text-surface-500 uppercase font-semibold">Delivered Sales</div>
                       <div className="text-xs font-bold text-surface-900 dark:text-white">{formatCurrency(r.amount)}</div>
                     </div>
                     <div className="p-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-100 dark:border-emerald-800/40">
-                      <div className="text-[9px] text-emerald-600 uppercase font-semibold">Collected</div>
+                      <div className="text-[9px] text-emerald-600 uppercase font-semibold">Realized</div>
                       <div className="text-xs font-bold text-emerald-700 dark:text-emerald-300">{formatCurrency(r.collected)}</div>
                     </div>
                     <div className="p-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-100 dark:border-amber-800/40">
-                      <div className="text-[9px] text-amber-600 uppercase font-semibold">Credit</div>
+                      <div className="text-[9px] text-amber-600 uppercase font-semibold">Credit / Unpaid</div>
                       <div className="text-xs font-bold text-amber-700 dark:text-amber-300">{formatCurrency(r.pending)}</div>
                     </div>
                   </div>
+                  {(r.pendingVerification > 0 || r.onlineRecorded > 0) && (
+                    <div className="mt-1.5 text-[10px] text-surface-500 dark:text-surface-400 flex justify-between px-1">
+                      <span>Cash: {formatCurrency(r.cashCollected)}</span>
+                      <span>Online Rec: {formatCurrency(r.onlineRecorded)}</span>
+                      {r.pendingVerification > 0 && (
+                        <span className="text-amber-600">Pending Verif: {formatCurrency(r.pendingVerification)}</span>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -833,13 +864,29 @@ export function WorkerDashboard() {
                 />
               </div>
 
+              {(collectionMode === 'upi' || collectionMode === 'cheque') && (
+                <div>
+                  <label className="block text-[11px] font-bold text-surface-700 dark:text-surface-300 mb-1">
+                    {collectionMode === 'upi' ? 'UPI Reference / UTR Number *' : 'Cheque Number *'}
+                  </label>
+                  <input
+                    type="text"
+                    placeholder={collectionMode === 'cheque' ? 'Enter cheque number' : 'Required: UTR / Transaction ID'}
+                    value={collectionRef}
+                    onChange={(e) => setCollectionRef(e.target.value)}
+                    className="w-full h-9 px-3 rounded-xl border border-surface-300 dark:border-surface-600 bg-white dark:bg-surface-700 text-xs font-mono text-surface-900 dark:text-white outline-none focus:border-blue-500"
+                    required
+                  />
+                </div>
+              )}
+
               <div>
                 <label className="block text-[11px] font-bold text-surface-700 dark:text-surface-300 mb-1">
-                  Reference / Note (Optional)
+                  Notes (Optional)
                 </label>
                 <input
                   type="text"
-                  placeholder={collectionMode === 'cheque' ? 'Cheque No. & Bank' : 'UPI Ref or note'}
+                  placeholder="Optional payment note"
                   value={collectionNotes}
                   onChange={(e) => setCollectionNotes(e.target.value)}
                   className="w-full h-9 px-3 rounded-xl border border-surface-200 dark:border-surface-700 bg-white dark:bg-surface-700 text-xs text-surface-900 dark:text-white outline-none focus:border-blue-500"

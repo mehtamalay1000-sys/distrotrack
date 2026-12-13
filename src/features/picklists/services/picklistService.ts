@@ -1,6 +1,6 @@
 import { supabase, isMockMode } from '@/lib/supabase';
 import { mockStore } from '@/lib/mockStore';
-import type { Picklist, PicklistItem } from '@/lib/database.types';
+import type { Picklist, PicklistItem, PicklistDeletePreview, PicklistDeleteResult } from '@/lib/database.types';
 
 export async function getPicklists(): Promise<Picklist[]> {
   try {
@@ -84,40 +84,85 @@ export async function updatePicklistStatus(id: string, status: Picklist['status'
   }
 }
 
-export async function deletePicklist(id: string): Promise<void> {
-  try {
-    const { data: delRecords } = await supabase
-      .from('deliveries')
-      .select('id')
-      .eq('picklist_id', id);
-
-    const deliveryIds = (delRecords || []).map((d) => d.id);
-    if (deliveryIds.length > 0) {
-      await supabase.from('delivery_items').delete().in('delivery_id', deliveryIds);
-      await supabase.from('deliveries').delete().in('id', deliveryIds);
-    }
-
-    const { data: invoices } = await supabase
-      .from('invoices')
-      .select('id')
-      .eq('picklist_id', id);
-
-    const invoiceIds = (invoices || []).map((i) => i.id);
-    if (invoiceIds.length > 0) {
-      await supabase.from('invoice_items').delete().in('invoice_id', invoiceIds);
-      await supabase.from('invoices').delete().in('id', invoiceIds);
-    }
-
-    await supabase.from('picklist_items').delete().eq('picklist_id', id);
-    await supabase.from('picklist_parties').delete().eq('picklist_id', id);
-    await supabase.from('picklists').delete().eq('id', id);
-  } catch (err) {
-    console.error('Error cascading picklist deletion:', err);
-  }
-
+export async function getPicklistDeletePreview(picklistId: string): Promise<PicklistDeletePreview> {
   if (isMockMode()) {
-    mockStore.deletePicklist(id);
+    const pl = mockStore.getPicklists().find((p) => p.id === picklistId);
+    const deliveries = mockStore.getDeliveries().filter((d) => d.picklist_id === picklistId);
+    const payments = mockStore.getPayments().filter((p) => p.picklist_id === picklistId);
+    const settledDeliveries = deliveries.filter((d) => ['delivered', 'partial', 'refused', 'failed'].includes(d.status)).length;
+    const canDelete = payments.length === 0 && settledDeliveries === 0 && pl?.status !== 'completed';
+    return {
+      picklist_id: picklistId,
+      picklist_number: pl?.picklist_number || '',
+      route_id: pl?.route_id || null,
+      route_code: '',
+      route_name: '',
+      status: pl?.status || 'draft',
+      deliveries: deliveries.length,
+      delivery_items: 0,
+      invoices: 0,
+      invoice_items: 0,
+      picklist_items: 0,
+      load_items: 0,
+      payments: payments.length,
+      financial_records: 0,
+      allocations: 0,
+      settled_deliveries: settledDeliveries,
+      expenses: 0,
+      inventory_movements: 0,
+      exceptions: 0,
+      can_delete: canDelete,
+      block_reason: canDelete ? null : 'Blocked: Picklist session contains completed deliveries or payment history.',
+    };
   }
+
+  const { data, error } = await (supabase.rpc as any)('get_picklist_delete_preview', {
+    p_picklist_id: picklistId,
+  });
+
+  if (error || !data) {
+    throw new Error(error?.message || 'Failed to inspect picklist session deletion eligibility.');
+  }
+
+  return data as PicklistDeletePreview;
+}
+
+export async function deletePicklistSessionAdmin(
+  picklistId: string,
+  reason: string
+): Promise<PicklistDeleteResult> {
+  if (isMockMode()) {
+    mockStore.deletePicklist(picklistId);
+    return {
+      success: true,
+      picklist_id: picklistId,
+      picklist_number: '',
+      route_id: null,
+      invoices_deleted: 0,
+      invoice_items_deleted: 0,
+      deliveries_deleted: 0,
+      delivery_items_deleted: 0,
+      picklist_items_deleted: 0,
+      load_items_deleted: 0,
+      message: 'Picklist deleted from mock store.',
+    };
+  }
+
+  const { data, error } = await (supabase.rpc as any)('delete_picklist_session_admin', {
+    p_picklist_id: picklistId,
+    p_confirm: true,
+    p_reason: reason.trim(),
+  });
+
+  if (error) {
+    throw new Error(error.message || 'Picklist session deletion rejected.');
+  }
+
+  return data as PicklistDeleteResult;
+}
+
+export async function deletePicklist(id: string, reason: string = 'Admin picklist session deletion'): Promise<void> {
+  await deletePicklistSessionAdmin(id, reason);
 }
 
 export async function adminAuthorizeRouteReconciliation(

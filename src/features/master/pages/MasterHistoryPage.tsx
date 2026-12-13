@@ -1,11 +1,12 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { QK } from '@/lib/queryKeys';
 import {
   RefreshCw, CalendarDays, TrendingUp, TrendingDown,
   Layers, Truck, Users,
 } from 'lucide-react';
 import {
   getHistoricalSummaries, getRouteProfitability,
-  type PeriodSummary, type RouteProfitabilityResponse,
 } from '@/features/master/services/masterService';
 
 // ── Helpers ──────────────────────────────────────────────────────
@@ -101,10 +102,6 @@ export function MasterHistoryPage() {
   const [customFrom, setCustomFrom] = useState({ year: now.getFullYear(), month: Math.max(1, now.getMonth() - 2) });
   const [customTo, setCustomTo] = useState({ year: now.getFullYear(), month: now.getMonth() + 1 });
 
-  const [summaries, setSummaries] = useState<PeriodSummary[]>([]);
-  const [routeProfitability, setRouteProfitability] = useState<RouteProfitabilityResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-
   const buildMonthList = (): Array<{ year: number; month: number }> => {
     if (mode === 'last6') return generateLastNMonths(6);
     if (mode === 'last12') return generateLastNMonths(12);
@@ -131,22 +128,22 @@ export function MasterHistoryPage() {
     return { from: fromStr, to: toStr };
   };
 
+  const activeRange = getActiveRange();
+
+  const { data: summaries = [], isLoading: sumLoading, refetch: refetchSum } = useQuery({
+    queryKey: [...QK.masterHistoricalSummaries, mode, activeRange.from, activeRange.to],
+    queryFn: () => getHistoricalSummaries(buildMonthList()),
+  });
+
+  const { data: routeProfitability = null, isLoading: rpLoading, refetch: refetchRp } = useQuery({
+    queryKey: [...QK.routeProfitability, 'master-history', activeRange.from, activeRange.to],
+    queryFn: () => getRouteProfitability({ start_date: activeRange.from, end_date: activeRange.to }),
+  });
+
+  const loading = sumLoading || rpLoading;
   const load = async () => {
-    setLoading(true);
-    const months = buildMonthList();
-    const range = getActiveRange();
-
-    const [summaryData, routeData] = await Promise.all([
-      getHistoricalSummaries(months),
-      getRouteProfitability({ start_date: range.from, end_date: range.to }),
-    ]);
-
-    setSummaries(summaryData);
-    setRouteProfitability(routeData);
-    setLoading(false);
+    await Promise.all([refetchSum(), refetchRp()]);
   };
-
-  useEffect(() => { load(); }, [mode, customFrom.year, customFrom.month, customTo.year, customTo.month]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Chart data
   const salesChartData = summaries.map(s => ({ label: s.label, value: s.totalSales, color: '#6366f1' }));

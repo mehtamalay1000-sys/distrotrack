@@ -2,20 +2,21 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { QK } from '@/lib/queryKeys';
 import { toast } from 'sonner';
-import { Plus, Search, MoreHorizontal, Edit2, Trash2, ChevronDown, ChevronUp, CheckCircle2, MapPin, Building2, Package, Settings2, RefreshCw, RotateCcw, Archive, AlertCircle } from 'lucide-react';
+import { Plus, Search, MoreHorizontal, Edit2, Trash2, ChevronDown, ChevronUp, CheckCircle2, MapPin, Building2, Package, Settings2, RefreshCw, RotateCcw, Archive, AlertCircle, Clock } from 'lucide-react';
 import { PageHeader, Button, Input, Select, Modal, EmptyState, LoadingState, ErrorState, StatusBadge, Card } from '@/shared/ui';
 import { getRoutes, createRoute, updateRoute, deleteRoute, archiveRoute, unarchiveRoute, seedOfficialRoutes, getRouteDeletePreview } from '../services/routeService';
 import { getWorkers } from '@/features/workers/services/workerService';
 import { getParties } from '@/features/parties/services/partyService';
 import { getDeliveries } from '@/features/deliveries/services/deliveryService';
 import { getPicklists } from '@/features/picklists/services/picklistService';
-import { getPayments, createPayment } from '@/features/payments/services/paymentService';
+import { getPayments, markDeliveryCredit } from '@/features/payments/services/paymentService';
 import { getRouteProfitability } from '@/features/expenses/services/expenseService';
 import { supabase, isMockMode } from '@/lib/supabase';
 import { mockStore } from '@/lib/mockStore';
 import { formatCurrency } from '@/shared/utils/format';
-import type { Route, PaymentMode, RouteProfitabilityItem } from '@/lib/database.types';
+import type { Route, RouteProfitabilityItem, Delivery } from '@/lib/database.types';
 import { AdminRouteEditorModal } from '../components/AdminRouteEditorModal';
+import { AdminCompleteDeliveryModal } from '@/features/deliveries/components/AdminCompleteDeliveryModal';
 
 export function RoutesPage() {
   const qc = useQueryClient();
@@ -23,9 +24,11 @@ export function RoutesPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Route | null>(null);
   const [editingRouteForItems, setEditingRouteForItems] = useState<Route | null>(null);
+  const [completingDelivery, setCompletingDelivery] = useState<Delivery | null>(null);
   const [menuOpen, setMenuOpen] = useState<string | null>(null);
   const [deletingRoute, setDeletingRoute] = useState<Route | null>(null);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deleteReason, setDeleteReason] = useState('');
   const [expandedRouteId, setExpandedRouteId] = useState<string | null>(null);
   const [showCompleted, setShowCompleted] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'active' | 'completed' | 'archived' | 'all'>('active');
@@ -100,7 +103,8 @@ export function RoutesPage() {
     onError: (e: Error) => toast.error(e.message),
   });
   const deleteMut = useMutation({
-    mutationFn: (id: string) => deleteRoute(id, true, true),
+    mutationFn: ({ id, confirmText, reason }: { id: string; confirmText: string; reason: string }) =>
+      deleteRoute(id, true, true, undefined, confirmText, reason),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['routes'] });
       qc.invalidateQueries({ queryKey: ['picklists'] });
@@ -120,128 +124,81 @@ export function RoutesPage() {
       qc.invalidateQueries({ queryKey: QK.deliveries });
       qc.invalidateQueries({ queryKey: QK.payments });
       qc.invalidateQueries({ queryKey: QK.inventory });
-      toast.success('Route and all route-owned operational data permanently deleted.');
+      toast.success('Route and its unused import records permanently deleted.');
       setDeletingRoute(null);
       setDeleteConfirmText('');
+      setDeleteReason('');
     },
     onError: (e: Error) => toast.error(e.message),
   });
 
-  // Mark entire route as complete
+  // Mark entire route as complete (requires all deliveries to be explicitly finalized first)
   const markRouteCompleteMut = useMutation({
     mutationFn: async (route: Route) => {
-      // Find all deliveries for parties on this route or picklists on this route
       const routeParties = parties.filter(p => p.route_id === route.id || p.route?.code === route.code);
       const partyIds = new Set(routeParties.map(p => p.id));
 
       const routeDeliveries = deliveries.filter(d => partyIds.has(d.party_id) || d.picklist?.route_id === route.id);
       const routePicklists = picklists.filter(pl => pl.route_id === route.id || pl.route?.code === route.code);
 
-      let routeTotalCash = 0;
-      let routeTotalUpi = 0;
-      let routeTotalCheque = 0;
-      let routeTotalCredit = 0;
-
-      for (const del of routeDeliveries) {
-        const party = parties.find(p => p.id === del.party_id);
-        const isCredit = (party && Number(party.outstanding_amount || 0) > 0) || del.payment_mode === 'credit';
-        const billAmt = Number(del.delivered_amount || del.total_amount || 0);
-
-        const mode: PaymentMode = isCredit
-          ? 'credit'
-          : (del.payment_mode === 'cheque' || del.payment_mode === 'upi' ? del.payment_mode : 'cash');
-        const collectedAmt = isCredit ? 0 : billAmt;
-
-        if (mode === 'cash') routeTotalCash += billAmt;
-        else if (mode === 'upi') routeTotalUpi += billAmt;
-        else if (mode === 'cheque') routeTotalCheque += billAmt;
-        else if (mode === 'credit') routeTotalCredit += billAmt;
-
-        const deliveredAt = del.delivered_at || new Date().toISOString();
-
-        // Update delivery in Supabase & mockStore
-        try {
-          await supabase.from('deliveries').update({
-            status: 'delivered',
-            delivered_amount: billAmt,
-            collected_amount: collectedAmt,
-            payment_mode: mode,
-            delivered_at: deliveredAt,
-          }).eq('id', del.id);
-        } catch {
-          // fallback
-        }
-
-        if (isMockMode()) {
-          mockStore.saveDelivery({
-            id: del.id,
-            status: 'delivered',
-            delivered_amount: billAmt,
-            collected_amount: collectedAmt,
-            payment_mode: mode,
-            delivered_at: deliveredAt,
-          });
-        }
-
-        // Record payment
-        if (billAmt > 0 && mode !== 'credit') {
-          await createPayment({
-            delivery_id: del.id,
-            party_id: del.party_id,
-            worker_id: del.worker_id || route.assigned_worker_id || undefined,
-            amount: billAmt,
-            payment_mode: mode,
-          });
-        }
+      const unfinished = routeDeliveries.filter(d => d.status === 'pending' || d.status === 'out_for_delivery');
+      if (unfinished.length > 0) {
+        throw new Error(
+          `${unfinished.length} pending delivery/deliveries remain on ${route.name}. Complete each bill explicitly (or mark refused/credit) before closing the route.`
+        );
       }
 
-      // Update route picklists
-      const totalCollected = routeTotalCash + routeTotalUpi + routeTotalCheque;
+      const now = new Date().toISOString();
       for (const pl of routePicklists) {
-        try {
-          await supabase.from('picklists').update({
-            status: 'completed',
-            completed_at: new Date().toISOString(),
-            completed_parties: routeDeliveries.length,
-            total_collected: totalCollected,
-            total_cash: routeTotalCash,
-            total_upi: routeTotalUpi,
-            total_cheque: routeTotalCheque,
-            total_credit: routeTotalCredit,
-          }).eq('id', pl.id);
-        } catch {
-          // fallback
-        }
-
-        if (isMockMode()) {
-          mockStore.savePicklist({
-            id: pl.id,
-            status: 'completed',
-            completed_at: new Date().toISOString(),
-            completed_parties: routeDeliveries.length,
-            total_collected: totalCollected,
-            total_cash: routeTotalCash,
-            total_cheque: routeTotalCheque,
-            total_credit: routeTotalCredit,
-          });
+        if (pl.status !== 'completed') {
+          if (!isMockMode()) {
+            const { error: plErr } = await supabase
+              .from('picklists')
+              .update({ status: 'completed', completed_at: pl.completed_at || now })
+              .eq('id', pl.id);
+            if (plErr) throw new Error(`Failed to close picklist ${pl.picklist_number}: ${plErr.message}`);
+          } else {
+            mockStore.savePicklist({ ...pl, status: 'completed', completed_at: pl.completed_at || now });
+          }
         }
       }
 
       await updateRoute(route.id, { status: 'completed' as any });
-      return { totalCash: routeTotalCash, totalCredit: routeTotalCredit };
+      const rProfits = (routeProfitability?.routes || []).filter(
+        (it: RouteProfitabilityItem) => it.route_id === route.id || it.route_code === route.code
+      );
+      const totalCash = rProfits.reduce((s, r) => s + Number(r.cash_collected || 0), 0);
+      return { totalCash };
     },
     onSuccess: (result) => {
-      qc.invalidateQueries({ queryKey: ['routes'] });
-      qc.invalidateQueries({ queryKey: ['deliveries'] });
-      qc.invalidateQueries({ queryKey: ['picklists'] });
-      qc.invalidateQueries({ queryKey: ['payments'] });
-      qc.invalidateQueries({ queryKey: ['dashboard-stats'] });
-      qc.invalidateQueries({ queryKey: ['worker-today-route'] });
-      qc.invalidateQueries({ queryKey: ['worker-history'] });
+      qc.invalidateQueries({ queryKey: QK.routes });
+      qc.invalidateQueries({ queryKey: QK.deliveries });
+      qc.invalidateQueries({ queryKey: QK.picklists });
+      qc.invalidateQueries({ queryKey: QK.payments });
+      qc.invalidateQueries({ queryKey: QK.routeProfitability });
+      qc.invalidateQueries({ queryKey: QK.dashboardStats });
+      qc.invalidateQueries({ queryKey: QK.workerTodayRouteAny });
+      qc.invalidateQueries({ queryKey: QK.workerHistoryAny });
       qc.invalidateQueries({ queryKey: QK.masterOperations });
       qc.invalidateQueries({ queryKey: QK.masterAllWorkers });
+      toast.success(`Route marked complete! Realized cash: ${formatCurrency(result?.totalCash || 0)}`);
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const markCreditMut = useMutation({
+    mutationFn: (deliveryId: string) => markDeliveryCredit(deliveryId, 'Marked as Credit/Udhari from Routes page'),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: QK.deliveries });
+      qc.invalidateQueries({ queryKey: QK.payments });
+      qc.invalidateQueries({ queryKey: QK.parties });
+      qc.invalidateQueries({ queryKey: QK.picklists });
+      qc.invalidateQueries({ queryKey: QK.routeProfitability });
+      qc.invalidateQueries({ queryKey: QK.workerTodayRouteAny });
+      qc.invalidateQueries({ queryKey: QK.workerHistoryAny });
+      qc.invalidateQueries({ queryKey: QK.masterOperations });
       qc.invalidateQueries({ queryKey: QK.dashboardStats });
-      toast.success(`Route completed! Recorded ${formatCurrency(result?.totalCash || 0)} Cash collected.`);
+      toast.success('Remaining balance marked as Credit / Udhari');
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -377,29 +334,63 @@ export function RoutesPage() {
         <div className="space-y-4">
           {activeRoutes.map((route) => {
             const isExpanded = expandedRouteId === route.id;
-            // Get parties assigned to this route
-            const routeParties = parties.filter(p => p.route_id === route.id || p.route?.code === route.code);
-            const partyIds = new Set(routeParties.map(p => p.id));
-
-            // Get picklists for this route
+            // Get picklists & authoritative profitability metrics for this route (sum across all picklists on route)
             const routePicklists = picklists.filter((pl) => pl.route_id === route.id || pl.route?.code === route.code);
-            const rProfit = routeProfitability?.routes?.find((it: RouteProfitabilityItem) => it.route_id === route.id || it.route_code === route.code);
+            const routePicklistIds = new Set(routePicklists.map((pl) => pl.id));
 
-            const routeSales = rProfit ? rProfit.sales : (routePicklists.reduce((sum, pl) => sum + Number(pl.total_amount || 0), 0) ||
-              routeParties.reduce((sum, p) => sum + Number(p.outstanding_amount || 0), 0));
+            // Get parties assigned to this route directly OR linked via route deliveries
+            const directRouteParties = parties.filter(p => p.route_id === route.id || p.route?.code === route.code);
+            const directPartyIds = new Set(directRouteParties.map(p => p.id));
 
             // Get deliveries on this route
-            const routeDeliveries = deliveries.filter(d => partyIds.has(d.party_id) || d.picklist?.route_id === route.id);
-            const completedCount = routeDeliveries.filter(d => d.status === 'delivered').length;
+            const routeDeliveries = deliveries.filter(
+              d =>
+                directPartyIds.has(d.party_id) ||
+                d.picklist?.route_id === route.id ||
+                (d.picklist_id ? routePicklistIds.has(d.picklist_id) : false)
+            );
+            const partyMap = new Map(directRouteParties.map(p => [p.id, p]));
+            for (const d of routeDeliveries) {
+              if (d.party_id && !partyMap.has(d.party_id)) {
+                const matched = parties.find(p => p.id === d.party_id) || d.party;
+                if (matched) partyMap.set(d.party_id, matched);
+              }
+            }
+            const routeParties = Array.from(partyMap.values());
+
+            const rProfits = (routeProfitability?.routes || []).filter(
+              (it: RouteProfitabilityItem) => it.route_id === route.id || it.route_code === route.code
+            );
+
+            const completedCount = routeDeliveries.filter(d => ['delivered', 'partial', 'refused', 'failed', 'cancelled'].includes(d.status)).length;
             const isAllDelivered = routeDeliveries.length > 0 && completedCount === routeDeliveries.length;
 
-            const routeCashCollected = rProfit ? rProfit.cash_collected : (routePicklists.reduce((s, pl) => s + Number(pl.total_cash || 0), 0));
-            const routeCreditAmount = rProfit ? rProfit.credit_sales : (routePicklists.reduce((s, pl) => s + Number(pl.total_credit || 0), 0));
-            const routeApprovedExpenses = rProfit ? rProfit.approved_expenses : 0;
-            const routeCogs = rProfit?.cogs ?? 0;
-            const routeGrossProfit = rProfit?.gross_profit ?? (routeSales - routeCogs);
-            const routeNetProfit = rProfit?.net_profit ?? (routeGrossProfit - routeApprovedExpenses);
-            const routeCogsStatus = rProfit?.cogs_status || 'complete';
+            const hasProfit = rProfits.length > 0;
+            const routeSales = hasProfit
+              ? rProfits.reduce((s, r) => s + Number(r.sales || 0), 0)
+              : routeDeliveries
+                  .filter(d => d.status === 'delivered' || d.status === 'partial')
+                  .reduce((sum, d) => sum + Number(d.delivered_amount || 0), 0);
+            const routeCashCollected = hasProfit
+              ? rProfits.reduce((s, r) => s + Number(r.cash_collected || 0), 0)
+              : routePicklists.reduce((s, pl) => s + Number(pl.total_cash || 0), 0);
+            const routeCreditAmount = hasProfit
+              ? rProfits.reduce((s, r) => s + Number(r.explicit_credit ?? r.credit_sales ?? 0), 0)
+              : routePicklists.reduce((s, pl) => s + Number(pl.total_credit || 0), 0);
+            const routePendingSettlement = hasProfit
+              ? rProfits.reduce(
+                  (s, r) => s + Number(r.upi_pending_verification || 0) + Number(r.cheque_pending || 0),
+                  0
+                )
+              : 0;
+            const routeApprovedExpenses = hasProfit ? rProfits.reduce((s, r) => s + Number(r.approved_expenses || 0), 0) : 0;
+            const routeCogs = hasProfit ? rProfits.reduce((s, r) => s + Number(r.cogs || 0), 0) : 0;
+            const routeGrossProfit = hasProfit ? rProfits.reduce((s, r) => s + Number(r.gross_profit ?? 0), 0) : (routeSales - routeCogs);
+            const routeNetProfit = hasProfit ? rProfits.reduce((s, r) => s + Number(r.net_profit ?? 0), 0) : (routeGrossProfit - routeApprovedExpenses);
+            const routeCogsStatus =
+              !hasProfit || rProfits.some(r => r.cogs_status === 'incomplete' || (r.missing_cost_items_count ?? 0) > 0)
+                ? 'incomplete'
+                : 'complete';
 
             return (
               <Card key={route.id} className="p-0 overflow-hidden border border-surface-200 dark:border-surface-700">
@@ -457,7 +448,13 @@ export function RoutesPage() {
                     {/* Gross Profit */}
                     <div className="text-xs">
                       <span className="text-emerald-600 dark:text-emerald-400 block uppercase font-medium text-[10px]">Gross Profit</span>
-                      <span className="font-black text-emerald-700 dark:text-emerald-400 text-sm">{formatCurrency(routeGrossProfit)}</span>
+                      {routeCogsStatus === 'incomplete' ? (
+                        <span className="font-semibold text-amber-600 dark:text-amber-400 text-xs" title="COGS coverage is incomplete — profit cannot be calculated accurately">
+                          Unavailable
+                        </span>
+                      ) : (
+                        <span className="font-black text-emerald-700 dark:text-emerald-400 text-sm">{formatCurrency(routeGrossProfit)}</span>
+                      )}
                     </div>
 
                     {/* Approved Expenses */}
@@ -471,9 +468,15 @@ export function RoutesPage() {
                     {/* Net Profit */}
                     <div className="text-xs">
                       <span className="text-surface-400 block uppercase font-medium text-[10px]">Net Profit</span>
-                      <span className={`font-black text-sm ${routeNetProfit >= 0 ? 'text-indigo-700 dark:text-indigo-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                        {formatCurrency(routeNetProfit)}
-                      </span>
+                      {routeCogsStatus === 'incomplete' ? (
+                        <span className="font-semibold text-amber-600 dark:text-amber-400 text-xs" title="COGS coverage is incomplete — profit cannot be calculated accurately">
+                          Unavailable
+                        </span>
+                      ) : (
+                        <span className={`font-black text-sm ${routeNetProfit >= 0 ? 'text-indigo-700 dark:text-indigo-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                          {formatCurrency(routeNetProfit)}
+                        </span>
+                      )}
                     </div>
 
                     {/* Cash Collected */}
@@ -481,6 +484,14 @@ export function RoutesPage() {
                       <span className="text-surface-400 block uppercase font-medium text-[10px]">Cash Collected</span>
                       <span className="font-black text-emerald-700 dark:text-emerald-400 text-sm">{formatCurrency(routeCashCollected)}</span>
                     </div>
+
+                    {/* Pending UPI / Cheque */}
+                    {routePendingSettlement > 0 && (
+                      <div className="text-xs">
+                        <span className="text-surface-400 block uppercase font-medium text-[10px]">Pending UPI/Chq</span>
+                        <span className="font-black text-indigo-600 dark:text-indigo-400 text-sm">{formatCurrency(routePendingSettlement)}</span>
+                      </div>
+                    )}
 
                     {/* Credit / Udhar */}
                     {routeCreditAmount > 0 && (
@@ -536,7 +547,7 @@ export function RoutesPage() {
                               <Archive className="h-3.5 w-3.5" /> Archive Route
                             </button>
                             <button
-                              onClick={() => { setDeletingRoute(route); setDeleteConfirmText(''); setMenuOpen(null); }}
+                              onClick={() => { setDeletingRoute(route); setDeleteConfirmText(''); setDeleteReason(''); setMenuOpen(null); }}
                               className="w-full flex items-center gap-2 px-3 py-1.5 text-sm text-danger-600 dark:text-danger-500 hover:bg-danger-50 dark:hover:bg-danger-950/40"
                               title="Delete route definition."
                             >
@@ -565,14 +576,54 @@ export function RoutesPage() {
                         {routeParties.map((party) => {
                           // Find delivery for this party on this route
                           const partyDelivery = routeDeliveries.find(d => d.party_id === party.id);
-                          const partyPayments = payments.filter(p => p.party_id === party.id);
-
-                          // Determine payment mode (cash, cheque, upi, credit)
-                          const latestPayment = partyPayments[0];
-                          const paymentMode = latestPayment?.payment_mode || (party.outstanding_amount > 0 ? 'credit' : 'cash');
+                          const deliveryPayments = partyDelivery
+                            ? (partyDelivery.payments && partyDelivery.payments.length > 0
+                                ? partyDelivery.payments
+                                : payments.filter(p => p.delivery_id === partyDelivery.id))
+                            : [];
+                          const activeRealPayments = deliveryPayments.filter(
+                            p =>
+                              !['reversed', 'bounced', 'cancelled', 'rejected'].includes(p.status) &&
+                              p.verification_status !== 'rejected' &&
+                              p.payment_mode !== 'credit'
+                          );
+                          const realizedPaid = activeRealPayments
+                            .filter(
+                              p =>
+                                (p.payment_mode === 'cash' && ['collected', 'cleared'].includes(p.status)) ||
+                                (p.payment_mode === 'cheque' && p.status === 'cleared') ||
+                                (p.payment_mode === 'upi' && p.verification_status === 'verified' && ['collected', 'cleared'].includes(p.status))
+                            )
+                            .reduce((s, p) => s + Number(p.amount || 0), 0);
+                          const pendingSettlementAmt = activeRealPayments
+                            .filter(
+                              p =>
+                                (p.payment_mode === 'upi' && p.verification_status === 'pending_verification') ||
+                                (p.payment_mode === 'cheque' && p.status === 'pending')
+                            )
+                            .reduce((s, p) => s + Number(p.amount || 0), 0);
+                          const totalCoveredAmt = realizedPaid + pendingSettlementAmt;
+                          const billAmt = partyDelivery
+                            ? (partyDelivery.status === 'delivered' || partyDelivery.status === 'partial'
+                                ? Number(partyDelivery.delivered_amount ?? partyDelivery.total_amount ?? 0)
+                                : Number(partyDelivery.total_amount ?? 0))
+                            : 0;
+                          const unpaidAmt = Math.max(0, billAmt - totalCoveredAmt);
+                          const latestPayment = activeRealPayments[0];
+                          const paymentMode =
+                            (partyDelivery?.is_explicit_credit || partyDelivery?.payment_mode === 'credit') && unpaidAmt > 0.01
+                              ? 'credit'
+                              : latestPayment?.payment_mode || (unpaidAmt <= 0.01 && realizedPaid > 0 ? 'cash' : partyDelivery?.payment_mode) || 'pending';
 
                           // Get picklist items for this party
                           const partyPicklistItems = routePicklists.flatMap(pl => (pl.items || []).filter(it => it.party_id === party.id || it.party?.code === party.code));
+
+                          const canCompletePartyDel = partyDelivery && (partyDelivery.status === 'pending' || partyDelivery.status === 'out_for_delivery');
+                          const canMarkPartyCredit =
+                            partyDelivery &&
+                            ['delivered', 'partial'].includes(partyDelivery.status) &&
+                            unpaidAmt > 0 &&
+                            !partyDelivery.is_explicit_credit;
 
                           return (
                             <div key={party.id} className="bg-white dark:bg-surface-800 p-3.5 rounded-xl border border-surface-200 dark:border-surface-700 shadow-xs">
@@ -588,7 +639,7 @@ export function RoutesPage() {
                                   </div>
                                 </div>
 
-                                <div className="flex items-center gap-3">
+                                <div className="flex items-center gap-3 flex-wrap">
                                   {/* Payment Mode Badge */}
                                   <div className="text-xs">
                                     <span className="text-surface-400 block text-[10px] uppercase font-medium">Payment Mode</span>
@@ -605,21 +656,56 @@ export function RoutesPage() {
                                   <div className="text-xs text-right">
                                     <span className="text-surface-400 block text-[10px] uppercase font-medium">Bill Amount</span>
                                     <span className="font-bold text-surface-900 dark:text-surface-100">
-                                      {formatCurrency(partyDelivery?.delivered_amount || partyDelivery?.total_amount || 0)}
+                                      {formatCurrency(billAmt)}
                                     </span>
                                   </div>
 
-                                  {/* Outstanding / Payment Status */}
+                                  {/* Realized Collection / Remaining Balance */}
                                   <div className="text-xs text-right">
                                     <span className="text-surface-400 block text-[10px] uppercase font-medium">
-                                      {paymentMode === 'credit' ? 'Credit Balance' : 'Cash Paid'}
-                                    </span>
-                                    <span className={`font-black ${paymentMode === 'credit' ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
                                       {paymentMode === 'credit'
-                                        ? formatCurrency(party.outstanding_amount || partyDelivery?.total_amount || 0)
-                                        : formatCurrency(partyDelivery?.collected_amount || partyDelivery?.total_amount || 0)}
+                                        ? 'Credit / Unpaid'
+                                        : pendingSettlementAmt > 0 && realizedPaid === 0
+                                        ? 'Pending Verify'
+                                        : 'Realized Paid'}
+                                    </span>
+                                    <span className={`font-black ${
+                                      paymentMode === 'credit' || (unpaidAmt > 0 && realizedPaid === 0)
+                                        ? 'text-amber-600 dark:text-amber-400'
+                                        : pendingSettlementAmt > 0 && realizedPaid === 0
+                                        ? 'text-indigo-600 dark:text-indigo-400'
+                                        : 'text-emerald-700 dark:text-emerald-400'
+                                    }`}>
+                                      {paymentMode === 'credit'
+                                        ? formatCurrency(unpaidAmt)
+                                        : pendingSettlementAmt > 0 && realizedPaid === 0
+                                        ? formatCurrency(pendingSettlementAmt)
+                                        : formatCurrency(realizedPaid)}
                                     </span>
                                   </div>
+
+                                  {canCompletePartyDel && partyDelivery && (
+                                    <Button
+                                      size="sm"
+                                      variant="primary"
+                                      icon={<CheckCircle2 className="h-3.5 w-3.5" />}
+                                      onClick={() => setCompletingDelivery(partyDelivery)}
+                                    >
+                                      Complete
+                                    </Button>
+                                  )}
+
+                                  {canMarkPartyCredit && partyDelivery && (
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      icon={<Clock className="h-3.5 w-3.5 text-amber-600" />}
+                                      loading={markCreditMut.isPending}
+                                      onClick={() => markCreditMut.mutate(partyDelivery.id)}
+                                    >
+                                      Mark Credit
+                                    </Button>
+                                  )}
                                 </div>
                               </div>
 
@@ -728,7 +814,7 @@ export function RoutesPage() {
                           <Archive className="h-4 w-4" />
                         </button>
                         <button
-                          onClick={() => { setDeletingRoute(route); setDeleteConfirmText(''); }}
+                          onClick={() => { setDeletingRoute(route); setDeleteConfirmText(''); setDeleteReason(''); }}
                           className="p-1.5 rounded-lg hover:bg-danger-50 dark:hover:bg-danger-950/40 text-surface-400 hover:text-danger-600 transition-colors"
                           title="Delete route"
                         >
@@ -797,7 +883,7 @@ export function RoutesPage() {
                           Unarchive / Restore
                         </Button>
                         <button
-                          onClick={() => { setDeletingRoute(route); setDeleteConfirmText(''); }}
+                          onClick={() => { setDeletingRoute(route); setDeleteConfirmText(''); setDeleteReason(''); }}
                           className="p-1.5 rounded-lg hover:bg-danger-50 dark:hover:bg-danger-950/40 text-surface-400 hover:text-danger-600 transition-colors"
                           title="Delete route"
                         >
@@ -832,14 +918,23 @@ export function RoutesPage() {
         />
       )}
 
+      {/* Admin Unified Complete Delivery Modal */}
+      {completingDelivery && (
+        <AdminCompleteDeliveryModal
+          delivery={completingDelivery}
+          onClose={() => setCompletingDelivery(null)}
+        />
+      )}
+
       {/* Delete Route Confirmation Modal */}
       <Modal
         open={!!deletingRoute}
         onClose={() => {
           setDeletingRoute(null);
           setDeleteConfirmText('');
+          setDeleteReason('');
         }}
-        title="Delete Route — Permanent Operational Data Reset"
+        title="Delete Route — Permanent Unused Route & Import Cleanup"
         footer={
           <>
             <Button
@@ -847,6 +942,7 @@ export function RoutesPage() {
               onClick={() => {
                 setDeletingRoute(null);
                 setDeleteConfirmText('');
+                setDeleteReason('');
               }}
             >
               Cancel
@@ -854,10 +950,15 @@ export function RoutesPage() {
             <Button
               variant="danger"
               loading={deleteMut.isPending}
-              disabled={deleteConfirmText.trim().toUpperCase() !== 'DELETE ROUTE' || deleteMut.isPending || Boolean(deletePreview && !deletePreview.can_delete)}
+              disabled={
+                deleteConfirmText.trim().toUpperCase() !== 'DELETE ROUTE' ||
+                deleteReason.trim().length < 3 ||
+                deleteMut.isPending ||
+                Boolean(deletePreview && !deletePreview.can_delete)
+              }
               onClick={() => {
-                if (deletingRoute && deleteConfirmText.trim().toUpperCase() === 'DELETE ROUTE') {
-                  deleteMut.mutate(deletingRoute.id);
+                if (deletingRoute && deleteConfirmText.trim().toUpperCase() === 'DELETE ROUTE' && deleteReason.trim().length >= 3) {
+                  deleteMut.mutate({ id: deletingRoute.id, confirmText: deleteConfirmText.trim().toUpperCase(), reason: deleteReason.trim() });
                 }
               }}
             >
@@ -913,9 +1014,15 @@ export function RoutesPage() {
                     </span>
                   </div>
                   <div className="flex justify-between border-b border-surface-100 dark:border-surface-800 pb-1">
-                    <span className="text-surface-600 dark:text-surface-400">Picklists/links:</span>
+                    <span className="text-surface-600 dark:text-surface-400">Picklists:</span>
                     <span className="font-bold text-surface-900 dark:text-surface-100">
                       {deletePreview?.picklists_count ?? 0}
+                    </span>
+                  </div>
+                  <div className="flex justify-between border-b border-surface-100 dark:border-surface-800 pb-1">
+                    <span className="text-surface-600 dark:text-surface-400">Invoices:</span>
+                    <span className="font-bold text-surface-900 dark:text-surface-100">
+                      {deletePreview?.invoices_count ?? 0}
                     </span>
                   </div>
                   <div className="flex justify-between border-b border-surface-100 dark:border-surface-800 pb-1">
@@ -976,17 +1083,28 @@ export function RoutesPage() {
               )}
             </div>
 
-            {/* Confirmation input */}
-            <div className="space-y-1.5 pt-1">
-              <label className="block text-xs font-semibold text-surface-800 dark:text-surface-200">
-                To confirm permanent deletion, type <span className="font-mono font-bold text-danger-600 dark:text-danger-400 select-all">DELETE ROUTE</span> below:
-              </label>
-              <Input
-                value={deleteConfirmText}
-                onChange={(e) => setDeleteConfirmText(e.target.value)}
-                placeholder="DELETE ROUTE"
-                autoFocus
-              />
+            {/* Correction Reason + Confirmation input */}
+            <div className="space-y-2.5 pt-1">
+              <div className="space-y-1">
+                <label className="block text-xs font-semibold text-surface-800 dark:text-surface-200">
+                  Reason for deletion <span className="text-danger-600">*</span>
+                </label>
+                <Input
+                  value={deleteReason}
+                  onChange={(e) => setDeleteReason(e.target.value)}
+                  placeholder="e.g. Incorrectly imported route / unused picklist session"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-xs font-semibold text-surface-800 dark:text-surface-200">
+                  To confirm permanent deletion, type <span className="font-mono font-bold text-danger-600 dark:text-danger-400 select-all">DELETE ROUTE</span> below:
+                </label>
+                <Input
+                  value={deleteConfirmText}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                  placeholder="DELETE ROUTE"
+                />
+              </div>
             </div>
           </div>
         )}

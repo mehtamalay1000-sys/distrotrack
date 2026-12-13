@@ -69,7 +69,9 @@ export function ImportPage() {
   const { data: workers = [] } = useQuery({ queryKey: ['workers'], queryFn: getWorkers });
 
   const validationBlocked =
-    parsedPicklist?.validation?.status === 'mismatch' && ackedPicklist !== parsedPicklist.picklistNumber;
+    (parsedPicklist?.validation?.status === 'mismatch' ||
+      parsedPicklist?.validation?.status === 'unverified') &&
+    ackedPicklist !== parsedPicklist?.picklistNumber;
 
   const importMutation = useMutation({
     mutationFn: async () => {
@@ -988,11 +990,22 @@ function PicklistCheckBanner({
   return (
     <div className={`rounded-xl border p-4 text-sm ${tone}`}>
       {v?.status === 'verified' && (
-        <div className="flex items-start gap-2 font-medium">
-          <CheckCircle2 className="h-5 w-5 shrink-0" />
-          <span>
-            Verified: {v.rowCount} invoices, Net Payable {formatCurrency(v.parsedTotal)} matches the printed total.
-          </span>
+        <div className="space-y-1">
+          <div className="flex items-start gap-2 font-medium">
+            <CheckCircle2 className="h-5 w-5 shrink-0" />
+            <span>
+              Verified: {v.rowCount} invoices, Net Payable {formatCurrency(v.parsedTotal)} agrees across all extracted SAP totals.
+            </span>
+          </div>
+          {v.checks && (
+            <div className="flex flex-wrap gap-2 pl-7 text-xs">
+              {v.checks.parsedMatchesTableTotal && <span>✓ Table Total: {formatCurrency(v.printedTotal ?? v.parsedTotal)}</span>}
+              {v.checks.parsedMatchesFooterTotal && <span>✓ Page 1 Footer: {formatCurrency(v.footerTotalValue ?? v.parsedTotal)}</span>}
+              {v.checks.parsedMatchesBillsTotal && <span>✓ Bills Sum: {formatCurrency(v.billsTotal ?? v.parsedTotal)}</span>}
+              {v.checks.billsCountMatchesPicklist && <span>✓ Bills Count: {v.billsCount}/{v.rowCount}</span>}
+              <span>✓ SAP Billing Date: {picklist.date}</span>
+            </div>
+          )}
         </div>
       )}
       {v?.status === 'mismatch' && (
@@ -1004,7 +1017,7 @@ function PicklistCheckBanner({
       {v?.status === 'unverified' && (
         <div className="flex items-start gap-2 font-medium">
           <AlertCircle className="h-5 w-5 shrink-0" />
-          <span>Could not verify the total ({v.rowCount} invoices parsed, {formatCurrency(v.parsedTotal)}).</span>
+          <span>Unverified total: Could not reliably extract printed grand total ({v.rowCount} invoices parsed, {formatCurrency(v.parsedTotal)}). Confirm manually against original SAP document.</span>
         </div>
       )}
 
@@ -1019,10 +1032,12 @@ function PicklistCheckBanner({
         </ul>
       )}
 
-      {v?.status === 'mismatch' && (
+      {(v?.status === 'mismatch' || v?.status === 'unverified') && (
         <label className="mt-3 flex cursor-pointer items-center gap-2 pl-0 font-medium">
           <input type="checkbox" checked={acked} onChange={(e) => onAck(e.target.checked)} className="h-4 w-4" />
-          I compared this with the PDF and want to import anyway
+          {v.status === 'unverified'
+            ? `I manually verified ${formatCurrency(v.parsedTotal)} (${v.rowCount} invoices) against the original SAP Picklist PDF`
+            : 'I compared this with the PDF and want to import anyway'}
         </label>
       )}
     </div>

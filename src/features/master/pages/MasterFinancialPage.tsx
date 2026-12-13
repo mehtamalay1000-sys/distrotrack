@@ -376,8 +376,8 @@ export function MasterFinancialPage() {
               />
               <KpiCard
                 label="Gross Profit"
-                value={formatCurrency(grossProfit)}
-                sub={`Gross Margin: ${grossMarginPct.toFixed(1)}%`}
+                value={isCogsIncomplete ? 'Unavailable' : formatCurrency(grossProfit)}
+                sub={isCogsIncomplete ? 'COGS coverage incomplete' : `Gross Margin: ${grossMarginPct.toFixed(1)}%`}
                 color="bg-emerald-100 text-emerald-600"
                 icon={IndianRupee}
               />
@@ -390,9 +390,9 @@ export function MasterFinancialPage() {
               />
               <KpiCard
                 label="Net Profit"
-                value={formatCurrency(netProfit)}
-                sub={`Net Margin: ${netMarginPct.toFixed(1)}%`}
-                color={netProfit >= 0 ? 'bg-teal-100 text-teal-700' : 'bg-red-100 text-red-600'}
+                value={isCogsIncomplete ? 'Unavailable' : formatCurrency(netProfit)}
+                sub={isCogsIncomplete ? 'COGS coverage incomplete' : `Net Margin: ${netMarginPct.toFixed(1)}%`}
+                color={isCogsIncomplete ? 'bg-amber-100 text-amber-700' : netProfit >= 0 ? 'bg-teal-100 text-teal-700' : 'bg-red-100 text-red-600'}
                 icon={TrendingUp}
               />
             </div>
@@ -509,12 +509,18 @@ export function MasterFinancialPage() {
                       <td className="py-2.5 px-3 text-slate-700">{r.worker_name || '—'}</td>
                       <td className="py-2.5 px-3 text-right font-bold text-slate-900">{formatCurrency(routeRevenue)}</td>
                       <td className="py-2.5 px-3 text-right text-slate-600">{formatCurrency(routeCogs)}</td>
-                      <td className="py-2.5 px-3 text-right font-medium text-emerald-700">{formatCurrency(routeGrossProfit)}</td>
+                      <td className="py-2.5 px-3 text-right font-medium text-emerald-700">
+                        {routeCostStatus === 'incomplete' ? <span className="text-amber-600 font-semibold">Unavailable</span> : formatCurrency(routeGrossProfit)}
+                      </td>
                       <td className="py-2.5 px-3 text-right text-rose-600">{formatCurrency(routeExpenses)}</td>
                       <td className="py-2.5 px-3 text-right font-bold">
-                        <span className={routeNetProfit >= 0 ? 'text-teal-700' : 'text-rose-600'}>
-                          {formatCurrency(routeNetProfit)}
-                        </span>
+                        {routeCostStatus === 'incomplete' ? (
+                          <span className="text-amber-600 font-semibold">Unavailable</span>
+                        ) : (
+                          <span className={routeNetProfit >= 0 ? 'text-teal-700' : 'text-rose-600'}>
+                            {formatCurrency(routeNetProfit)}
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-center">
                         <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${

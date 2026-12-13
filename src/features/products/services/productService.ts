@@ -1348,4 +1348,105 @@ export async function getProductMrpHistory(sku: string): Promise<ProductMrpHisto
   return mockStore.getProductMrpHistory(normSku);
 }
 
+// ── Unresolved SKU Resolution (Admin / Master) ─────────────────────────────
+
+export interface UnresolvedSkuSummaryItem {
+  sku: string;
+  imported_product_name: string;
+  source_type: string;
+  source_reference: string | null;
+  first_seen_at: string | null;
+  last_seen_at: string | null;
+  affected_delivery_items: number;
+  affected_invoices: Array<{ invoice_id: string; invoice_number: string }>;
+  affected_deliveries: Array<{ delivery_id: string; status: string }>;
+  affected_routes: Array<{ route_id: string; route_name: string; route_code: string; picklist_number: string }>;
+}
+
+export interface UnresolvedSkusSummaryResponse {
+  success: boolean;
+  unresolved_count: number;
+  items: UnresolvedSkuSummaryItem[];
+}
+
+export async function getUnresolvedSkusSummary(): Promise<UnresolvedSkusSummaryResponse> {
+  if (isMockMode()) {
+    const items = mockStore
+      .getUnmappedSkuExceptions()
+      .filter((u) => u.status === 'unresolved')
+      .map((u) => ({
+        sku: u.sku,
+        imported_product_name: u.imported_product_name || u.sku,
+        source_type: u.source_type || 'picklist',
+        source_reference: u.source_reference || null,
+        first_seen_at: u.first_seen_at || null,
+        last_seen_at: u.last_seen_at || null,
+        affected_delivery_items: 0,
+        affected_invoices: [],
+        affected_deliveries: [],
+        affected_routes: [],
+      }));
+    return { success: true, unresolved_count: items.length, items };
+  }
+
+  const { data, error } = await supabase.rpc('get_unresolved_skus_summary');
+  if (error) {
+    throw new Error(`Failed to load unresolved SKUs: ${error.message}`);
+  }
+  const res = (data || {}) as Partial<UnresolvedSkusSummaryResponse>;
+  const list = Array.isArray(res.items) ? res.items : [];
+  return {
+    success: Boolean(res.success ?? true),
+    unresolved_count: Number(res.unresolved_count ?? list.length),
+    items: list,
+  };
+}
+
+export interface ResolveUnresolvedSkuInput {
+  sourceSku: string;
+  targetProductId?: string;
+  newProduct?: {
+    sku: string;
+    name: string;
+    uom?: string;
+    rate?: number;
+    mrp?: number;
+    category?: string;
+    brand?: string;
+  };
+  notes?: string;
+}
+
+export async function resolveUnresolvedSku(input: ResolveUnresolvedSkuInput): Promise<{
+  success: boolean;
+  target_product_id: string;
+  target_sku: string;
+  target_name: string;
+  created_new_product: boolean;
+  updated_counts: {
+    delivery_items: number;
+    picklist_items: number;
+    invoice_items: number;
+    purchase_items: number;
+  };
+}> {
+  if (isMockMode()) {
+    throw new Error('Unresolved SKU atomic RPC resolution requires Supabase staging/production backend.');
+  }
+
+  const { data, error } = await supabase.rpc('resolve_unresolved_sku_admin', {
+    p_source_sku: input.sourceSku,
+    p_target_product_id: input.targetProductId ?? null,
+    p_new_product: input.newProduct ?? null,
+    p_notes: input.notes ?? null,
+  });
+
+  if (error) {
+    throw new Error(`SKU resolution failed: ${error.message}`);
+  }
+
+  return data as any;
+}
+
+
 

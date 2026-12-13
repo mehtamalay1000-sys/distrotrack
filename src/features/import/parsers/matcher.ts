@@ -120,8 +120,29 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
         matchedInvoice.partyCode = party.partyCode;
       }
 
+      // Build picklist name -> explicit SKU index so ambiguous name-only SAP invoice SKUs
+      // (e.g. two SAP SKUs sharing "Cibaca 123 9+3") align to the explicit SKU on this picklist.
+      const picklistNameToSku = new Map<string, string>();
+      for (const plItem of picklist.items || []) {
+        const nk = normalizeName(plItem.productName);
+        if (nk && plItem.sku && !picklistNameToSku.has(nk)) {
+          picklistNameToSku.set(nk, plItem.sku);
+        }
+      }
+
       // Populate party.items from matchedInvoice.items if party.items is empty
       if (matchedInvoice.items && matchedInvoice.items.length > 0) {
+        for (const invItem of matchedInvoice.items) {
+          const invNameKey = normalizeName(invItem.productName);
+          const plSku = invNameKey ? picklistNameToSku.get(invNameKey) : undefined;
+          if (plSku && plSku !== invItem.sku) {
+            const plItemSample = (picklist.items || []).find((p) => p.sku === plSku);
+            if (plItemSample && normalizeName(plItemSample.productName) === invNameKey) {
+              invItem.sku = plSku;
+            }
+          }
+        }
+
         const convertedItems: ParsedPicklistItem[] = matchedInvoice.items.map((invItem) => {
           const resolved = resolveCanonicalProductIdentity(invItem.sku, invItem.productName, invItem.rate);
           return {
@@ -142,21 +163,19 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
         }
       }
 
-      // Check amount discrepancy: Compare rounded net payable amounts (e.g. 1595 vs 1595)
+      // Check amount discrepancy strictly against ₹1.00 rounding tolerance
       let status: MatchPair['status'] = 'matched';
       const picklistAmt = party.totalAmount;
       const originalBillAmt = matchedInvoice.netAmount;
       const rawDiff = Math.abs(picklistAmt - originalBillAmt);
-      const roundedDiff = Math.abs(Math.round(picklistAmt) - Math.round(originalBillAmt));
 
-      if (roundedDiff > 2.0 && picklistAmt > 0 && originalBillAmt > 0 && rawDiff > 50.0) {
+      if (picklistAmt > 0 && originalBillAmt > 0 && rawDiff > 1.0) {
         status = 'discrepancy';
         notes.push(`Amount mismatch: Picklist value ₹${picklistAmt.toFixed(2)} vs Invoice net ₹${originalBillAmt.toFixed(2)}.`);
       } else {
         status = 'matched';
         notes.push(`Net Payable ₹${Math.round(originalBillAmt || picklistAmt)} matched.`);
-        // Align invoice net amount with Picklist party total amount if picklist has the official SAP Net Payable total
-        if (party.totalAmount > 0 && (matchedInvoice.netAmount === 0 || rawDiff <= 50.0)) {
+        if (matchedInvoice.netAmount === 0 && party.totalAmount > 0) {
           matchedInvoice.netAmount = party.totalAmount;
           matchedInvoice.totalAmount = party.totalAmount;
         } else if (party.totalAmount === 0 && matchedInvoice.netAmount > 0) {
@@ -242,6 +261,40 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
   const discrepanciesCount = pairs.filter((p) => p.status === 'discrepancy').length;
 
   const isFullyMatched = missingBillsCount === 0 && unexpectedBillsCount === 0 && discrepanciesCount === 0;
+
+  // 5-way financial verification across Picklist & Bills PDFs
+  if (picklist.validation && uniqueBills.length > 0) {
+    const billsTotal = Math.round(uniqueBills.reduce((s, inv) => s + Number(inv.netAmount || 0), 0) * 100) / 100;
+    const billsCount = uniqueBills.length;
+    const billsTotalMatches = Math.abs(billsTotal - picklist.validation.parsedTotal) <= 1.0;
+    const billsCountMatches = billsCount === picklist.validation.rowCount;
+    picklist.validation = {
+      ...picklist.validation,
+      billsTotal,
+      billsCount,
+      checks: {
+        parsedMatchesTableTotal: picklist.validation.checks?.parsedMatchesTableTotal ?? null,
+        parsedMatchesFooterTotal: picklist.validation.checks?.parsedMatchesFooterTotal ?? null,
+        tableMatchesFooterTotal: picklist.validation.checks?.tableMatchesFooterTotal ?? null,
+        invoiceCountMatchesFooter: picklist.validation.checks?.invoiceCountMatchesFooter ?? null,
+        parsedMatchesBillsTotal: billsTotalMatches,
+        billsCountMatchesPicklist: billsCountMatches,
+      },
+      issues: [
+        ...picklist.validation.issues,
+        ...(!billsTotalMatches
+          ? [`SAP Bills PDF total (₹${billsTotal.toFixed(2)}) differs from Picklist parsed total (₹${picklist.validation.parsedTotal.toFixed(2)}).`]
+          : []),
+        ...(!billsCountMatches
+          ? [`SAP Bills PDF count (${billsCount}) differs from Picklist invoice count (${picklist.validation.rowCount}).`]
+          : []),
+      ],
+      status:
+        !billsTotalMatches || !billsCountMatches
+          ? 'mismatch'
+          : picklist.validation.status,
+    };
+  }
 
   if (!isFullyMatched) {
     warnings.push(`Import reconciliation: ${matchedCount} matched, ${missingBillsCount} missing bills, ${unexpectedBillsCount} unexpected bills, ${discrepanciesCount} discrepancies.`);

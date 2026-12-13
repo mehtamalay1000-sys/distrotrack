@@ -29,6 +29,7 @@ import { formatCurrency, getLocalDateString } from '@/shared/utils/format';
 import type { Product } from '@/lib/database.types';
 import { useAuth } from '@/app/AuthProvider';
 import { AdminClearInventoryModal } from '@/features/inventory/components/AdminClearInventoryModal';
+import { UnresolvedProductsSection } from '../components/UnresolvedProductsSection';
 
 interface ProductsPageProps {
   defaultTab?: 'catalog' | 'inventory';
@@ -568,6 +569,7 @@ export function ProductsPage({ defaultTab }: ProductsPageProps) {
       {/* ═════════════════════════════════════════════════════════════ */}
       {activeTab === 'catalog' && (
         <div className="space-y-4">
+          <UnresolvedProductsSection products={products} />
           {/* Controls: Search & Category Filter */}
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
             <div className="relative w-full sm:w-80">

@@ -1,4 +1,4 @@
-import { supabase } from '@/lib/supabase';
+import { supabase, isMockMode } from '@/lib/supabase';
 import { mockStore } from '@/lib/mockStore';
 import { getCanonicalSapCatalogCount } from '@/features/products/data/productMaster';
 import { getExpenses, getRouteProfitability } from '@/features/expenses/services/expenseService';
@@ -1664,12 +1664,16 @@ export async function getMasterInventoryExceptions(): Promise<MasterInventoryExc
 
 export async function getMasterUnmappedSkus(): Promise<UnmappedSkuException[]> {
   try {
-    const { data } = await supabase.from('unmapped_sku_exceptions').select('*').order('last_seen_at', { ascending: false });
+    const { data } = await supabase
+      .from('unmapped_sku_exceptions')
+      .select('*')
+      .eq('status', 'unresolved')
+      .order('last_seen_at', { ascending: false });
     if (data && data.length > 0) return data as UnmappedSkuException[];
   } catch {
     // fallback
   }
-  return mockStore.getUnmappedSkuExceptions();
+  return isMockMode() ? mockStore.getUnmappedSkuExceptions().filter(u => u.status === 'unresolved') : [];
 }
 
 export async function getMasterRouteStockExceptions(): Promise<RouteStockException[]> {
@@ -1902,7 +1906,8 @@ export async function getMasterSapImportsOverview(): Promise<SapImportSummary> {
         .limit(20),
       supabase
         .from('unmapped_sku_exceptions')
-        .select('id', { count: 'exact', head: true }),
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'unresolved'),
     ]);
 
     let purchaseImports = (purchaseRes.data ?? []).map((r: any) => ({

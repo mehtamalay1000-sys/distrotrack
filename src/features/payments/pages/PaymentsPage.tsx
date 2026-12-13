@@ -9,7 +9,16 @@ import {
 } from 'lucide-react';
 import { PageHeader, Button, Input, Select, Modal, EmptyState, LoadingState, ErrorState, StatusBadge } from '@/shared/ui';
 import { UPIQRPayment } from '@/shared/ui/UPIQRPayment';
-import { getPayments, createPayment, reversePayment, deletePayment, updateChequeStatus } from '../services/paymentService';
+import {
+  getPayments,
+  createPayment,
+  reversePayment,
+  deletePayment,
+  updateChequeStatus,
+  verifyUpiPayment,
+  rejectUpiPayment,
+  markDeliveryCredit,
+} from '../services/paymentService';
 import { getParties } from '@/features/parties/services/partyService';
 import { getWorkers } from '@/features/workers/services/workerService';
 import { getRoutes } from '@/features/routes/services/routeService';
@@ -23,20 +32,22 @@ export function PaymentsPage() {
   const qc = useQueryClient();
   const [search, setSearch] = useState('');
   const [selectedRouteId, setSelectedRouteId] = useState<string>('all');
-  const [statusTab, setStatusTab] = useState<'all' | 'paid' | 'remaining'>('all');
+  const [statusTab, setStatusTab] = useState<'all' | 'paid' | 'pending_upi' | 'remaining'>('all');
   const [modalOpen, setModalOpen] = useState(false);
   const [showUpiQR, setShowUpiQR] = useState(false);
-  const [pendingUpiForm, setPendingUpiForm] = useState<typeof form | null>(null);
   const [upiPartyName, setUpiPartyName] = useState('');
+  const [formError, setFormError] = useState('');
 
   // Auth & role check for privileged actions
   const { role, isMaster } = useAuth();
   const canDelete = role === 'owner' || role === 'master' || isMaster;
 
-  // Payment inspection, reversal & deletion states
+  // Payment inspection, reversal, rejection & deletion states
   const [viewingPayment, setViewingPayment] = useState<Payment | null>(null);
   const [reversingPayment, setReversingPayment] = useState<Payment | null>(null);
   const [reversalReason, setReversalReason] = useState('');
+  const [rejectingUpi, setRejectingUpi] = useState<Payment | null>(null);
+  const [upiRejectReason, setUpiRejectReason] = useState('');
   const [deletingPayment, setDeletingPayment] = useState<Payment | null>(null);
   const [deleteReason, setDeleteReason] = useState('');
   const [hideReversed, setHideReversed] = useState(false);
@@ -50,6 +61,7 @@ export function PaymentsPage() {
     delivery_id: preDeliveryId,
     amount: preAmount,
     payment_mode: 'cash' as PaymentMode,
+    reference_number: '',
     cheque_number: '',
     cheque_date: '',
     cheque_bank: '',
@@ -74,18 +86,70 @@ export function PaymentsPage() {
     }
   }, [prePartyId, preDeliveryId, preAmount]);
 
+  function invalidateAllFinancialQueries() {
+    qc.invalidateQueries({ queryKey: QK.payments });
+    qc.invalidateQueries({ queryKey: QK.parties });
+    qc.invalidateQueries({ queryKey: QK.deliveries });
+    qc.invalidateQueries({ queryKey: QK.picklists });
+    qc.invalidateQueries({ queryKey: QK.routes });
+    qc.invalidateQueries({ queryKey: QK.pendingCollections });
+    qc.invalidateQueries({ queryKey: QK.dashboardStats });
+    qc.invalidateQueries({ queryKey: QK.masterOperations });
+    qc.invalidateQueries({ queryKey: QK.masterKpisAny });
+    qc.invalidateQueries({ queryKey: QK.masterExceptionsAny });
+    qc.invalidateQueries({ queryKey: ['route-profitability'] });
+    qc.invalidateQueries({ queryKey: ['worker-payments'] });
+    qc.invalidateQueries({ queryKey: ['worker-performance-metrics'] });
+    qc.invalidateQueries({ queryKey: QK.workerTodayRouteAny });
+    qc.invalidateQueries({ queryKey: ['worker-route-deliveries'] });
+  }
+
   const createMut = useMutation({
     mutationFn: createPayment,
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: QK.payments });
-      qc.invalidateQueries({ queryKey: QK.parties });
-      qc.invalidateQueries({ queryKey: QK.deliveries });
-      qc.invalidateQueries({ queryKey: QK.dashboardStats });
-      qc.invalidateQueries({ queryKey: QK.masterOperations });
-      qc.invalidateQueries({ queryKey: QK.masterKpisAny });
-      qc.invalidateQueries({ queryKey: QK.masterExceptionsAny });
-      toast.success('Payment recorded');
+    onSuccess: (_, vars) => {
+      invalidateAllFinancialQueries();
+      toast.success(
+        vars.payment_mode === 'upi'
+          ? 'Online/UPI payment recorded (Pending Verification)'
+          : vars.payment_mode === 'cheque'
+          ? 'Cheque recorded (Pending clearance)'
+          : 'Payment recorded'
+      );
       closeModal();
+    },
+    onError: (e: Error) => {
+      setFormError(e.message);
+      toast.error(e.message);
+    },
+  });
+
+  const markCreditMut = useMutation({
+    mutationFn: (args: { deliveryId: string; reason?: string }) =>
+      markDeliveryCredit(args.deliveryId, args.reason),
+    onSuccess: () => {
+      invalidateAllFinancialQueries();
+      toast.success('Remaining unpaid balance marked as explicit Credit/Udhari.');
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const verifyUpiMut = useMutation({
+    mutationFn: (paymentId: string) => verifyUpiPayment(paymentId, 'Verified by Admin'),
+    onSuccess: () => {
+      invalidateAllFinancialQueries();
+      toast.success('UPI payment verified and posted to party ledger.');
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const rejectUpiMut = useMutation({
+    mutationFn: (args: { paymentId: string; reason: string }) =>
+      rejectUpiPayment(args.paymentId, args.reason),
+    onSuccess: () => {
+      invalidateAllFinancialQueries();
+      toast.success('UPI payment rejected and invoice balance released.');
+      setRejectingUpi(null);
+      setUpiRejectReason('');
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -94,14 +158,8 @@ export function PaymentsPage() {
     mutationFn: (args: { paymentId: string; reason: string }) =>
       reversePayment(args.paymentId, args.reason),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: QK.payments });
-      qc.invalidateQueries({ queryKey: QK.parties });
-      qc.invalidateQueries({ queryKey: QK.deliveries });
-      qc.invalidateQueries({ queryKey: QK.dashboardStats });
-      qc.invalidateQueries({ queryKey: QK.masterOperations });
-      qc.invalidateQueries({ queryKey: QK.masterKpisAny });
-      qc.invalidateQueries({ queryKey: QK.masterExceptionsAny });
-      toast.success('Payment successfully reversed with ledger update.');
+      invalidateAllFinancialQueries();
+      toast.success('Payment reversed with audit ledger entry; invoice reopened.');
       setReversingPayment(null);
       setReversalReason('');
     },
@@ -109,18 +167,11 @@ export function PaymentsPage() {
   });
 
   const deleteMut = useMutation({
-    mutationFn: (args: { paymentId: string; reason: string }) =>
-      deletePayment(args.paymentId, args.reason),
+    mutationFn: (args: { paymentId: string; reason: string; confirmed: boolean }) =>
+      deletePayment(args.paymentId, args.reason, args.confirmed),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['payments'] });
-      qc.invalidateQueries({ queryKey: QK.payments });
-      qc.invalidateQueries({ queryKey: QK.parties });
-      qc.invalidateQueries({ queryKey: QK.deliveries });
-      qc.invalidateQueries({ queryKey: QK.dashboardStats });
-      qc.invalidateQueries({ queryKey: QK.masterOperations });
-      qc.invalidateQueries({ queryKey: QK.masterKpisAny });
-      qc.invalidateQueries({ queryKey: QK.masterExceptionsAny });
-      toast.success('Payment permanently deleted and customer balance recalibrated.');
+      invalidateAllFinancialQueries();
+      toast.success('Erroneous payment deleted and affected balances reconciled.');
       setDeletingPayment(null);
       setDeleteReason('');
     },
@@ -131,23 +182,20 @@ export function PaymentsPage() {
     mutationFn: (args: { paymentId: string; status: 'cleared' | 'bounced'; notes?: string }) =>
       updateChequeStatus(args.paymentId, args.status, args.notes),
     onSuccess: (_, variables) => {
-      qc.invalidateQueries({ queryKey: QK.payments });
-      qc.invalidateQueries({ queryKey: QK.parties });
-      qc.invalidateQueries({ queryKey: QK.dashboardStats });
-      qc.invalidateQueries({ queryKey: QK.masterOperations });
-      qc.invalidateQueries({ queryKey: QK.masterKpisAny });
-      qc.invalidateQueries({ queryKey: QK.masterExceptionsAny });
+      invalidateAllFinancialQueries();
       toast.success(`Cheque marked as ${variables.status.toUpperCase()}`);
     },
     onError: (e: Error) => toast.error(e.message),
   });
 
   function openCreate() {
+    setFormError('');
     setForm({
       party_id: '',
       delivery_id: '',
       amount: 0,
       payment_mode: 'cash',
+      reference_number: '',
       cheque_number: '',
       cheque_date: '',
       cheque_bank: '',
@@ -158,35 +206,53 @@ export function PaymentsPage() {
   }
 
   function closeModal() {
+    setFormError('');
     setModalOpen(false);
   }
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    setFormError('');
     if (!form.party_id) {
-      toast.error('Please select a party');
+      const msg = 'Please select a party';
+      setFormError(msg);
+      toast.error(msg);
       return;
     }
-    // If UPI/Online — show QR instead of saving directly
-    if (form.payment_mode === 'upi') {
-      const selectedParty = parties.find((p) => p.id === form.party_id);
-      setUpiPartyName(selectedParty?.name || '');
-      setPendingUpiForm({ ...form });
-      setModalOpen(false);
-      setShowUpiQR(true);
+    if (!form.amount || form.amount <= 0) {
+      const msg = 'Please enter a valid positive amount';
+      setFormError(msg);
+      toast.error(msg);
       return;
     }
-    createMut.mutate(form);
+    if (form.payment_mode === 'upi' && !form.reference_number.trim()) {
+      const msg = 'UPI Reference / UTR number is required for online/UPI payments.';
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (form.payment_mode === 'cheque' && !form.cheque_number.trim()) {
+      const msg = 'Cheque number is required for cheque payments.';
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
+    createMut.mutate({
+      ...form,
+      reference_number: form.payment_mode === 'upi' ? form.reference_number.trim() : undefined,
+      cheque_number: form.payment_mode === 'cheque' ? form.cheque_number.trim() : undefined,
+      notes: form.notes.trim() || undefined,
+    });
   }
 
-  function handleUpiConfirm(refNumber?: string) {
-    if (!pendingUpiForm) return;
-    createMut.mutate({
-      ...pendingUpiForm,
-      notes: refNumber ? `UPI Ref: ${refNumber}` : pendingUpiForm.notes,
-    });
+  function handleUpiConfirm(refNumber: string) {
+    setForm((prev) => ({
+      ...prev,
+      reference_number: refNumber.trim(),
+    }));
+    setFormError('');
     setShowUpiQR(false);
-    setPendingUpiForm(null);
+    setModalOpen(true);
   }
 
   // ── Helper: Get route ID of a payment ─────────────────────────────────
@@ -207,40 +273,70 @@ export function PaymentsPage() {
     return rId === selectedRouteId;
   });
 
-  // ── 2. Calculate Paid vs Remaining for the selected route filter ────────
+  function isUpiPendingVerif(p: Payment): boolean {
+    return (
+      p.payment_mode === 'upi' &&
+      !['reversed', 'bounced', 'cancelled', 'rejected'].includes(p.status) &&
+      (p.status === 'pending' || p.verification_status === 'pending_verification')
+    );
+  }
+
+  function isRealizedPayment(p: Payment): boolean {
+    if (p.payment_mode === 'cash') return p.status === 'collected' || p.status === 'cleared';
+    if (p.payment_mode === 'cheque') return p.status === 'cleared';
+    if (p.payment_mode === 'upi') {
+      return (
+        (p.status === 'collected' || p.status === 'cleared') &&
+        p.verification_status !== 'pending_verification' &&
+        p.verification_status !== 'rejected'
+      );
+    }
+    return false;
+  }
+
+  // ── 2. Calculate Paid vs Pending vs Remaining for the selected route ────
   const totalPaid = routeFiltered
-    .filter((p) => p.payment_mode !== 'credit')
+    .filter((p) => isRealizedPayment(p))
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
 
   const totalRemaining = routeFiltered
-    .filter((p) => p.payment_mode === 'credit')
+    .filter((p) => p.payment_mode === 'credit' || p.is_pending_credit)
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
 
   const totalCash = routeFiltered
-    .filter((p) => p.payment_mode === 'cash')
+    .filter((p) => p.payment_mode === 'cash' && isRealizedPayment(p))
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
 
-  const totalCheque = routeFiltered
-    .filter((p) => p.payment_mode === 'cheque')
+  const totalChequeCleared = routeFiltered
+    .filter((p) => p.payment_mode === 'cheque' && p.status === 'cleared')
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
 
-  const totalUpi = routeFiltered
-    .filter((p) => p.payment_mode === 'upi')
+  const totalChequePending = routeFiltered
+    .filter((p) => p.payment_mode === 'cheque' && p.status === 'pending')
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+
+  const totalUpiVerified = routeFiltered
+    .filter((p) => p.payment_mode === 'upi' && isRealizedPayment(p))
+    .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+
+  const totalUpiPending = routeFiltered
+    .filter((p) => isUpiPendingVerif(p))
+    .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+
+  const pendingUpiCount = routeFiltered.filter((p) => isUpiPendingVerif(p)).length;
 
   // ── 3. Apply Tab & Search Filters for Table ──────────────────────────
   const finalFiltered = routeFiltered.filter((p) => {
-    // Hide reversed payments if toggled
-    if (hideReversed && p.status === 'reversed') return false;
+    if (hideReversed && (p.status === 'reversed' || p.status === 'rejected' || p.status === 'cancelled')) return false;
 
-    // Status tab filter
-    if (statusTab === 'paid' && p.payment_mode === 'credit') return false;
-    if (statusTab === 'remaining' && p.payment_mode !== 'credit') return false;
+    if (statusTab === 'paid' && !isRealizedPayment(p)) return false;
+    if (statusTab === 'pending_upi' && !isUpiPendingVerif(p)) return false;
+    if (statusTab === 'remaining' && p.payment_mode !== 'credit' && !p.is_pending_credit) return false;
 
     const pt = p.party || parties.find((x) => x.id === p.party_id || x.code === p.party_id);
-    // Search filter
     const matchesSearch =
       (pt?.name ?? '').toLowerCase().includes(search.toLowerCase()) ||
+      (p.reference_number ?? '').toLowerCase().includes(search.toLowerCase()) ||
       (p.cheque_number ?? '').toLowerCase().includes(search.toLowerCase()) ||
       ((p as any).invoice_number ?? '').toLowerCase().includes(search.toLowerCase()) ||
       (p.invoice?.invoice_number ?? '').toLowerCase().includes(search.toLowerCase()) ||
@@ -363,17 +459,22 @@ export function PaymentsPage() {
         <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-2xl p-4 shadow-xs">
           <div className="flex items-center justify-between mb-2">
             <span className="text-xs font-semibold text-surface-500 dark:text-surface-400 uppercase">
-              Cheques & UPI
+              Cleared Bank &amp; Pending Review
             </span>
             <div className="h-7 w-7 rounded-lg bg-blue-100 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 flex items-center justify-center">
               <CreditCard className="h-4 w-4" />
             </div>
           </div>
           <div className="text-xl font-extrabold text-surface-900 dark:text-white">
-            {formatCurrency(totalCheque + totalUpi)}
+            {formatCurrency(totalChequeCleared + totalUpiVerified)}
           </div>
-          <div className="text-[10px] text-surface-400 mt-0.5">
-            Cheque: {formatCurrency(totalCheque)} • UPI: {formatCurrency(totalUpi)}
+          <div className="text-[10px] text-surface-400 mt-0.5 space-y-0.5">
+            <div>Cleared Cheque: {formatCurrency(totalChequeCleared)} • Verified UPI: {formatCurrency(totalUpiVerified)}</div>
+            {(totalUpiPending > 0 || totalChequePending > 0) && (
+              <div className="text-amber-600 dark:text-amber-400 font-semibold">
+                Pending UPI Verif: {formatCurrency(totalUpiPending)} • Pending Chq: {formatCurrency(totalChequePending)}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -381,36 +482,46 @@ export function PaymentsPage() {
       {/* ── TABS & SEARCH BAR ───────────────────────────────────────────── */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
         {/* Payment Status Tabs */}
-        <div className="inline-flex p-1 rounded-xl bg-surface-200/70 dark:bg-surface-800 border border-surface-300/60 dark:border-surface-700 text-xs font-bold">
+        <div className="inline-flex flex-wrap p-1 rounded-xl bg-surface-200/70 dark:bg-surface-800 border border-surface-300/60 dark:border-surface-700 text-xs font-bold gap-0.5">
           <button
             onClick={() => setStatusTab('all')}
-            className={`px-4 py-2 rounded-lg transition-all cursor-pointer ${
+            className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer ${
               statusTab === 'all'
                 ? 'bg-white dark:bg-surface-700 text-surface-900 dark:text-white shadow-xs'
                 : 'text-surface-600 dark:text-surface-400 hover:text-surface-900'
             }`}
           >
-            All Payments ({routeFiltered.length})
+            All ({routeFiltered.length})
           </button>
           <button
             onClick={() => setStatusTab('paid')}
-            className={`px-4 py-2 rounded-lg transition-all cursor-pointer ${
+            className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer ${
               statusTab === 'paid'
                 ? 'bg-emerald-600 text-white shadow-xs'
                 : 'text-surface-600 dark:text-surface-400 hover:text-emerald-600'
             }`}
           >
-            Paid / Collected ({routeFiltered.filter((p) => p.payment_mode !== 'credit').length})
+            Realized ({routeFiltered.filter((p) => isRealizedPayment(p)).length})
+          </button>
+          <button
+            onClick={() => setStatusTab('pending_upi')}
+            className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer ${
+              statusTab === 'pending_upi'
+                ? 'bg-orange-600 text-white shadow-xs'
+                : 'text-surface-600 dark:text-surface-400 hover:text-orange-600'
+            }`}
+          >
+            Pending UPI ({pendingUpiCount})
           </button>
           <button
             onClick={() => setStatusTab('remaining')}
-            className={`px-4 py-2 rounded-lg transition-all cursor-pointer ${
+            className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer ${
               statusTab === 'remaining'
                 ? 'bg-amber-600 text-white shadow-xs'
                 : 'text-surface-600 dark:text-surface-400 hover:text-amber-600'
             }`}
           >
-            Remaining / Credit ({routeFiltered.filter((p) => p.payment_mode === 'credit').length})
+            Unpaid / Credit ({routeFiltered.filter((p) => p.payment_mode === 'credit' || p.is_pending_credit).length})
           </button>
         </div>
 
@@ -472,15 +583,29 @@ export function PaymentsPage() {
             </thead>
             <tbody>
               {finalFiltered.map((p) => {
-                const isPaid = p.payment_mode !== 'credit';
+                const isPaid = isRealizedPayment(p);
                 const party = p.party || parties.find((x) => x.id === p.party_id || x.code === p.party_id);
                 const directRoute = p.route || (p.route_id ? routes.find((r) => r.id === p.route_id) : null);
                 const deliveryRoute = (p.delivery as any)?.picklist?.route || (p.delivery?.picklist?.route_id ? routes.find((r) => r.id === p.delivery?.picklist?.route_id) : null);
                 const matchedRoute = directRoute || deliveryRoute;
                 const routeName = matchedRoute?.name || '—';
 
-                const isReversed = p.status === 'reversed';
+                const isReversed = p.status === 'reversed' || p.status === 'cancelled' || p.status === 'rejected';
                 const isChequePending = p.payment_mode === 'cheque' && p.status === 'pending';
+                const isUpiPending = isUpiPendingVerif(p);
+                const isGenuineSettled = isPaid || p.status === 'bounced' || p.status === 'reversed';
+
+                const statusLabel = p.is_pending_credit
+                  ? (p.delivery?.is_explicit_credit ? 'Explicit Credit' : 'Unpaid Balance')
+                  : isUpiPending
+                  ? 'Pending Verification'
+                  : p.payment_mode === 'upi' && p.verification_status === 'verified'
+                  ? 'Verified Online'
+                  : p.status === 'rejected' || p.verification_status === 'rejected'
+                  ? 'Rejected'
+                  : isChequePending
+                  ? 'Pending Cheque'
+                  : p.status;
 
                 return (
                   <tr key={p.id} className={isReversed ? 'opacity-60 bg-surface-50/60 dark:bg-surface-900/30' : ''}>
@@ -505,16 +630,16 @@ export function PaymentsPage() {
                     <td>
                       <span
                         className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${
-                          p.status === 'collected' || p.status === 'cleared'
+                          isPaid
                             ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                            : p.status === 'pending'
+                            : isUpiPending || isChequePending || p.status === 'pending'
                             ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-                            : p.status === 'bounced'
+                            : p.status === 'bounced' || p.status === 'rejected'
                             ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
                             : 'bg-surface-200 text-surface-700 dark:bg-surface-700 dark:text-surface-300'
                         }`}
                       >
-                        {p.status}
+                        {statusLabel}
                       </span>
                     </td>
                     <td className="text-xs text-surface-600 dark:text-surface-400">
@@ -549,33 +674,52 @@ export function PaymentsPage() {
                         {formatCurrency(p.amount)}
                       </div>
                       <div className="text-[9px] font-bold text-surface-400 uppercase">
-                        {isReversed ? 'Void / Reversed' : isPaid ? 'Paid' : 'Remaining'}
+                        {isReversed ? statusLabel : isPaid ? 'Settled' : isUpiPending ? 'Pending Verif' : isChequePending ? 'Pending Cheque' : 'Receivable'}
                       </div>
                     </td>
                     <td className="text-right">
                       <div className="flex items-center justify-end gap-1.5">
-                        {/* Pending Credit Collection Action */}
+                        {/* Pending Credit Collection + Mark Credit Actions */}
                         {(p.payment_mode === 'credit' || p.is_pending_credit) && p.status === 'pending' && (
-                          <button
-                            onClick={() => {
-                              setForm({
-                                party_id: p.party_id,
-                                delivery_id: p.delivery_id || '',
-                                amount: p.amount,
-                                payment_mode: 'cash',
-                                cheque_number: '',
-                                cheque_date: '',
-                                cheque_bank: '',
-                                notes: `Credit collected for ${p.party?.name || 'Customer'}`,
-                                worker_id: p.worker_id || '',
-                              });
-                              setModalOpen(true);
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors"
-                            title="Collect Payment & Mark Complete"
-                          >
-                            <Check className="h-3.5 w-3.5" /> Mark Complete
-                          </button>
+                          <>
+                            <button
+                              onClick={() => {
+                                setFormError('');
+                                setForm({
+                                  party_id: p.party_id,
+                                  delivery_id: p.delivery_id || '',
+                                  amount: p.amount,
+                                  payment_mode: 'cash',
+                                  reference_number: '',
+                                  cheque_number: '',
+                                  cheque_date: '',
+                                  cheque_bank: '',
+                                  notes: `Credit collected for ${p.party?.name || 'Customer'}`,
+                                  worker_id: p.worker_id || '',
+                                });
+                                setModalOpen(true);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer shadow-xs transition-colors"
+                              title="Collect Payment"
+                            >
+                              <Check className="h-3.5 w-3.5" /> Collect
+                            </button>
+                            {p.delivery_id && !p.delivery?.is_explicit_credit && (
+                              <button
+                                onClick={() =>
+                                  markCreditMut.mutate({
+                                    deliveryId: p.delivery_id!,
+                                    reason: 'Marked explicit Credit/Udhari from Admin Payments',
+                                  })
+                                }
+                                disabled={markCreditMut.isPending}
+                                className="px-2 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 hover:bg-amber-100 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 text-[10px] font-bold cursor-pointer"
+                                title="Mark remaining balance as explicit Credit/Udhari"
+                              >
+                                Mark Credit
+                              </button>
+                            )}
+                          </>
                         )}
 
                         {/* View Payment Details */}
@@ -586,6 +730,31 @@ export function PaymentsPage() {
                         >
                           <Eye className="h-4 w-4" />
                         </button>
+
+                        {/* Online / UPI Verification Lifecycle */}
+                        {isUpiPending && (
+                          <>
+                            <button
+                              onClick={() => verifyUpiMut.mutate(p.id)}
+                              disabled={verifyUpiMut.isPending}
+                              className="px-2 py-1 rounded bg-emerald-100 hover:bg-emerald-200 text-emerald-800 dark:bg-emerald-950 dark:hover:bg-emerald-900 dark:text-emerald-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                              title="Verify Online/UPI Settlement"
+                            >
+                              <Check className="h-3 w-3" /> Verify
+                            </button>
+                            <button
+                              onClick={() => {
+                                setRejectingUpi(p);
+                                setUpiRejectReason('');
+                              }}
+                              disabled={rejectUpiMut.isPending}
+                              className="px-2 py-1 rounded bg-rose-100 hover:bg-rose-200 text-rose-800 dark:bg-rose-950 dark:hover:bg-rose-900 dark:text-rose-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                              title="Reject Online/UPI Payment"
+                            >
+                              <X className="h-3 w-3" /> Reject
+                            </button>
+                          </>
+                        )}
 
                         {/* Cheque Lifecycle: Clear or Bounce */}
                         {isChequePending && (
@@ -613,29 +782,29 @@ export function PaymentsPage() {
                           </>
                         )}
 
-                        {/* Reverse / Void Action (Settled Payments Only) */}
-                        {!p.is_pending_credit && !isReversed && (
+                        {/* Reverse Action (Genuine Settled Financial Transactions) */}
+                        {!p.is_pending_credit && isPaid && !isReversed && (
                           <button
                             onClick={() => {
                               setReversingPayment(p);
                               setReversalReason('');
                             }}
                             className="p-1.5 rounded-lg hover:bg-amber-50 dark:hover:bg-amber-950/40 text-surface-400 hover:text-amber-600 transition-colors cursor-pointer"
-                            title="Reverse Payment (Append-only Ledger)"
+                            title="Reverse Payment (Audited Ledger Reversal)"
                           >
                             <RotateCcw className="h-4 w-4" />
                           </button>
                         )}
 
-                        {/* Admin Permanent Delete Action (Settled Payments Only) */}
-                        {canDelete && !p.is_pending_credit && (
+                        {/* Admin Controlled Delete (Eligible Unsettled/Erroneous Records Only) */}
+                        {canDelete && !p.is_pending_credit && !isGenuineSettled && (
                           <button
                             onClick={() => {
                               setDeletingPayment(p);
                               setDeleteReason('');
                             }}
                             className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-surface-400 hover:text-rose-600 transition-colors cursor-pointer"
-                            title="Delete Payment (Admin Permanent Delete)"
+                            title="Delete Unsettled / Erroneous Record (Admin Only)"
                           >
                             <Trash2 className="h-4 w-4" />
                           </button>
@@ -687,20 +856,50 @@ export function PaymentsPage() {
           <Select
             label="Payment Mode"
             value={form.payment_mode}
-            onChange={(e) => setForm({ ...form, payment_mode: e.target.value as PaymentMode })}
+            onChange={(e) => {
+              setFormError('');
+              setForm({ ...form, payment_mode: e.target.value as PaymentMode });
+            }}
             options={[
               { value: 'cash', label: '💵 Cash Collection' },
               { value: 'cheque', label: '🧾 Cheque Collection' },
-              { value: 'upi', label: '📲 Online / UPI (Show QR Code)' },
-              { value: 'credit', label: '📋 Credit / Udhari (Remaining)' },
+              { value: 'upi', label: '📲 Online / UPI (Manual UTR / QR)' },
             ]}
           />
           {form.payment_mode === 'upi' && (
-            <div className="flex items-center gap-2 bg-orange-50 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-800/40 rounded-xl px-3 py-2">
-              <Wifi className="h-3.5 w-3.5 text-orange-500 flex-shrink-0" />
-              <p className="text-xs text-orange-700 dark:text-orange-300 font-medium">
-                Clicking <strong>Record Payment</strong> will display Sanghavi Traders' QR code for the customer to scan.
-              </p>
+            <div className="space-y-2 bg-orange-50 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-800/40 rounded-xl p-3">
+              <Input
+                label="UPI Reference / UTR Number *"
+                value={form.reference_number}
+                onChange={(e) => {
+                  setFormError('');
+                  setForm({ ...form, reference_number: e.target.value });
+                }}
+                placeholder="Enter UTR / transaction reference (e.g. 423512345678)"
+                required
+              />
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] text-orange-700 dark:text-orange-300 font-medium">
+                  Enters <strong>Pending Verification</strong> until Admin verifies bank settlement.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const selectedParty = parties.find((p) => p.id === form.party_id);
+                    setUpiPartyName(selectedParty?.name || '');
+                    setModalOpen(false);
+                    setShowUpiQR(true);
+                  }}
+                  className="shrink-0 px-2.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Wifi className="h-3 w-3" /> Show QR
+                </button>
+              </div>
+            </div>
+          )}
+          {formError && (
+            <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300">
+              {formError}
             </div>
           )}
           <Input
@@ -753,10 +952,11 @@ export function PaymentsPage() {
       </Modal>
 
       {/* ── UPI QR Overlay ────────────────────────────────────────────── */}
-      {showUpiQR && pendingUpiForm && (
+      {showUpiQR && (
         <UPIQRPayment
-          amount={pendingUpiForm.amount}
+          amount={form.amount}
           partyName={upiPartyName}
+          initialRefNumber={form.reference_number}
           onClose={() => {
             setShowUpiQR(false);
             setModalOpen(true);
@@ -928,6 +1128,58 @@ export function PaymentsPage() {
         )}
       </Modal>
 
+      {/* ── REJECT UPI PAYMENT MODAL ────────────────────────────────────── */}
+      <Modal
+        open={!!rejectingUpi}
+        onClose={() => setRejectingUpi(null)}
+        title="Reject Pending Online / UPI Payment"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRejectingUpi(null)}>Cancel</Button>
+            <Button
+              variant="danger"
+              loading={rejectUpiMut.isPending}
+              onClick={() => {
+                if (!upiRejectReason.trim()) {
+                  toast.error('Please provide a mandatory reason for rejecting this UPI payment');
+                  return;
+                }
+                if (rejectingUpi) {
+                  rejectUpiMut.mutate({ paymentId: rejectingUpi.id, reason: upiRejectReason.trim() });
+                }
+              }}
+            >
+              Confirm Rejection
+            </Button>
+          </>
+        }
+      >
+        {rejectingUpi && (
+          <div className="space-y-3 text-xs">
+            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 space-y-1">
+              <div className="font-bold text-rose-800 dark:text-rose-300">
+                UTR Not Received / Failed Verification
+              </div>
+              <p className="text-rose-700 dark:text-rose-300">
+                Rejecting UPI {formatCurrency(rejectingUpi.amount)} (Ref: {rejectingUpi.reference_number || 'N/A'}) frees the linked invoice balance so payment can be collected cleanly.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <label className="block text-xs font-bold text-surface-700 dark:text-surface-300">
+                Mandatory Rejection Reason *
+              </label>
+              <input
+                type="text"
+                value={upiRejectReason}
+                onChange={(e) => setUpiRejectReason(e.target.value)}
+                placeholder="e.g. UTR not found in bank statement, customer transaction failed..."
+                className="w-full p-2.5 text-xs rounded-xl border border-surface-300 dark:border-surface-600 bg-white dark:bg-surface-800 text-surface-900 dark:text-white outline-none focus:ring-2 focus:ring-rose-500/30"
+              />
+            </div>
+          </div>
+        )}
+      </Modal>
+
       {/* ── DELETE PAYMENT CONFIRMATION MODAL ────────────────────────────── */}
       <Modal
         open={!!deletingPayment}
@@ -940,10 +1192,15 @@ export function PaymentsPage() {
               variant="danger"
               loading={deleteMut.isPending}
               onClick={() => {
+                if (!deleteReason.trim()) {
+                  toast.error('Please provide a mandatory reason for deleting this payment');
+                  return;
+                }
                 if (deletingPayment) {
                   deleteMut.mutate({
                     paymentId: deletingPayment.id,
-                    reason: deleteReason.trim() || 'Deleted by admin',
+                    reason: deleteReason.trim(),
+                    confirmed: true,
                   });
                 }
               }}
@@ -958,10 +1215,11 @@ export function PaymentsPage() {
             <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 flex items-start gap-2">
               <AlertCircle className="h-5 w-5 text-rose-600 shrink-0 mt-0.5" />
               <div className="text-rose-800 dark:text-rose-300 space-y-1">
-                <div className="font-bold">Permanent Payment Deletion</div>
+                <div className="font-bold">Controlled Deletion (Test / Erroneous Records Only)</div>
                 <div>
-                  This action will permanently delete this payment from the system, remove its credit
-                  from the ledger, and restore the customer's outstanding debt balance.
+                  Removes unsettled or erroneous test entries on open routes and reconciles affected
+                  balances and totals. Genuine settled transactions (collected cash, cleared cheques,
+                  verified UPI, or closed routes) must use Audited Reversal instead.
                 </div>
               </div>
             </div>
@@ -991,7 +1249,7 @@ export function PaymentsPage() {
 
             <div className="space-y-1">
               <label className="block text-xs font-bold text-surface-700 dark:text-surface-300">
-                Reason for Deletion (Optional)
+                Mandatory Reason for Deletion *
               </label>
               <input
                 type="text"

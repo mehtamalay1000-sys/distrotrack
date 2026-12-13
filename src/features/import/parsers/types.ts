@@ -21,25 +21,42 @@ export interface ParsedPicklistParty {
 export interface ParsedPicklistLoadItem {
   sku: string;
   quantity: number;
+  freeQuantity?: number;
+  mrp?: number;
+}
+
+export interface PicklistVerificationChecks {
+  parsedMatchesTableTotal: boolean | null;
+  parsedMatchesFooterTotal: boolean | null;
+  tableMatchesFooterTotal: boolean | null;
+  invoiceCountMatchesFooter: boolean | null;
+  parsedMatchesBillsTotal: boolean | null;
+  billsCountMatchesPicklist: boolean | null;
 }
 
 /**
  * Result of cross-checking the parsed invoice table against the totals printed on the SAP page.
- *  - verified:   row Net Payable sum matches the printed Total row and no serial numbers are missing
- *  - mismatch:   sum differs, rows are missing, or no rows were found -> import should be blocked until acknowledged
- *  - unverified: nothing contradicts the data, but no printed Total row was found to compare against
+ *  - verified:   row Net Payable sum matches the printed Total row(s) & invoice counts with no missing rows
+ *  - mismatch:   sum differs, rows are missing, or no rows were found -> import blocked until manually confirmed
+ *  - unverified: nothing contradicts the data, but printed Total(s) could not be extracted reliably
  */
 export interface PicklistValidation {
   status: 'verified' | 'mismatch' | 'unverified';
   parsedTotal: number;
   printedTotal: number | null;
+  footerTotalValue?: number | null;
   rowCount: number;
   expectedRows: number | null;
+  expectedInvoiceCount?: number | null;
+  billsTotal?: number | null;
+  billsCount?: number | null;
+  checks?: PicklistVerificationChecks;
   issues: string[];
 }
 
 export interface ParsedPicklist {
   picklistNumber: string;
+  /** SAP Billing Date from picklist header (YYYY-MM-DD). */
   date: string;
   routeCode: string;
   routeName: string;
@@ -52,6 +69,18 @@ export interface ParsedPicklist {
   rawText: string;
   warnings: string[];
   validation?: PicklistValidation;
+  footerTotalValue?: number | null;
+  footerInvoiceCount?: number | null;
+  tableGrossAmount?: number | null;
+  tableSchemeAmount?: number | null;
+  tableTaxAmount?: number | null;
+  tableNetAmountBeforeRoundOff?: number | null;
+  printedLoadFreeQty?: number | null;
+  printedLoadTotalQty?: number | null;
+  totalCommercialQty?: number;
+  totalFreeQty?: number;
+  totalPhysicalQty?: number;
+  uniqueSkuCount?: number;
 }
 
 export interface ParsedInvoiceItem {
@@ -75,7 +104,14 @@ export interface ParsedInvoice {
   salesRep: string;
   items: ParsedInvoiceItem[];
   totalAmount: number;
+  grossAmount?: number;
+  schemeDiscount?: number;
+  taxableAmount?: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
   taxAmount: number;
+  netInvoiceAmount?: number;
+  roundOff?: number;
   netAmount: number;
   pageCount: number;
   rawText: string;

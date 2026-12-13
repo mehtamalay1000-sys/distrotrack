@@ -2,29 +2,44 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Search, CheckCircle2, Truck, DollarSign, Trash2 } from 'lucide-react';
+import { Search, CheckCircle2, Truck, DollarSign, Trash2, Clock } from 'lucide-react';
 import { PageHeader, Button, Select, StatusBadge, EmptyState, LoadingState, ErrorState } from '@/shared/ui';
 import { getDeliveries, updateDeliveryStatus, assignDeliveryWorker, deleteDelivery } from '../services/deliveryService';
+import { markDeliveryCredit } from '@/features/payments/services/paymentService';
 import { getWorkers } from '@/features/workers/services/workerService';
 import { formatCurrency, formatDate } from '@/shared/utils/format';
 import { QK } from '@/lib/queryKeys';
 import type { Delivery } from '@/lib/database.types';
+import { AdminCompleteDeliveryModal } from '../components/AdminCompleteDeliveryModal';
 
 export function DeliveriesPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [completingDelivery, setCompletingDelivery] = useState<Delivery | null>(null);
 
-  const { data: deliveries = [], isLoading, error } = useQuery({ queryKey: ['deliveries'], queryFn: getDeliveries });
-  const { data: workers = [] } = useQuery({ queryKey: ['workers'], queryFn: getWorkers });
+  const { data: deliveries = [], isLoading, error } = useQuery({ queryKey: QK.deliveries, queryFn: getDeliveries });
+  const { data: workers = [] } = useQuery({ queryKey: QK.workers, queryFn: getWorkers });
+
+  const invalidateDeliveryRelated = () => {
+    qc.invalidateQueries({ queryKey: QK.deliveries });
+    qc.invalidateQueries({ queryKey: QK.payments });
+    qc.invalidateQueries({ queryKey: QK.parties });
+    qc.invalidateQueries({ queryKey: QK.routes });
+    qc.invalidateQueries({ queryKey: QK.picklists });
+    qc.invalidateQueries({ queryKey: QK.routeProfitability });
+    qc.invalidateQueries({ queryKey: QK.dashboardStats });
+    qc.invalidateQueries({ queryKey: QK.workerTodayRouteAny });
+    qc.invalidateQueries({ queryKey: QK.workerHistoryAny });
+    qc.invalidateQueries({ queryKey: QK.masterOperations });
+    qc.invalidateQueries({ queryKey: QK.masterAllWorkers });
+  };
 
   const statusMut = useMutation({
     mutationFn: ({ id, status }: { id: string; status: Delivery['status'] }) => updateDeliveryStatus(id, status),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: QK.deliveries });
-      qc.invalidateQueries({ queryKey: QK.dashboardStats });
-      qc.invalidateQueries({ queryKey: QK.masterOperations });
+      invalidateDeliveryRelated();
       toast.success('Delivery status updated');
     },
     onError: (e: Error) => toast.error(e.message),
@@ -33,22 +48,26 @@ export function DeliveriesPage() {
   const workerMut = useMutation({
     mutationFn: ({ id, workerId }: { id: string; workerId: string | null }) => assignDeliveryWorker(id, workerId),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: QK.deliveries });
-      qc.invalidateQueries({ queryKey: QK.masterOperations });
+      invalidateDeliveryRelated();
       toast.success('Worker assigned');
     },
     onError: (e: Error) => toast.error(e.message),
   });
 
   const deleteMut = useMutation({
-    mutationFn: deleteDelivery,
+    mutationFn: (id: string) => deleteDelivery(id),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: QK.deliveries });
-      qc.invalidateQueries({ queryKey: QK.payments });
-      qc.invalidateQueries({ queryKey: QK.dashboardStats });
-      qc.invalidateQueries({ queryKey: QK.workerTodayRouteAny });
-      qc.invalidateQueries({ queryKey: QK.masterOperations });
-      toast.success('Delivery order deleted');
+      invalidateDeliveryRelated();
+      toast.success('Delivery removed from route');
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const creditMut = useMutation({
+    mutationFn: (d: Delivery) => markDeliveryCredit(d.id, 'Marked as Credit/Udhari from Admin Deliveries'),
+    onSuccess: () => {
+      invalidateDeliveryRelated();
+      toast.success('Remaining balance marked as Credit / Udhari');
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -92,6 +111,7 @@ export function DeliveriesPage() {
               { value: 'pending', label: 'Pending' },
               { value: 'out_for_delivery', label: 'Out for Delivery' },
               { value: 'delivered', label: 'Delivered' },
+              { value: 'partial', label: 'Partial Delivery' },
               { value: 'failed', label: 'Failed' },
             ]}
           />
@@ -105,7 +125,7 @@ export function DeliveriesPage() {
           description={search ? 'Try adjusting your filters' : 'Import an SAP Picklist to populate delivery tasks'}
         />
       ) : (
-        <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl overflow-hidden">
+        <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl overflow-x-auto">
           <table className="dt-table">
             <thead>
               <tr>
@@ -113,7 +133,7 @@ export function DeliveriesPage() {
                 <th>Invoice / Picklist Ref</th>
                 <th>Assigned Worker</th>
                 <th>Delivery Date</th>
-                <th>Amount</th>
+                <th>Bill Amount</th>
                 <th>Payment Mode</th>
                 <th>Status</th>
                 <th className="text-right">Actions</th>
@@ -121,18 +141,43 @@ export function DeliveriesPage() {
             </thead>
             <tbody>
               {filtered.map((d) => {
-                const totalPaid = (d.payments || []).reduce((acc, p) => acc + Number(p.amount), 0);
-                const delAmount = Number(
-                  d.delivered_amount ||
-                  d.total_amount ||
-                  d.invoice?.net_amount ||
-                  d.collected_amount ||
-                  totalPaid ||
-                  0
+                const activePayments = (d.payments || []).filter(
+                  (p) =>
+                    !['reversed', 'bounced', 'cancelled', 'rejected'].includes(p.status) &&
+                    p.verification_status !== 'rejected' &&
+                    p.payment_mode !== 'credit'
                 );
-                const isPaid = totalPaid >= delAmount && delAmount > 0;
-                const effectiveMode = d.payment_mode || (d.payments && d.payments[0] ? d.payments[0].payment_mode : null);
-                const chequeNo = d.payments && d.payments[0] ? d.payments[0].cheque_number : null;
+                const realizedPaid = activePayments
+                  .filter(
+                    (p) =>
+                      (p.payment_mode === 'cash' && ['collected', 'cleared'].includes(p.status)) ||
+                      (p.payment_mode === 'cheque' && p.status === 'cleared') ||
+                      (p.payment_mode === 'upi' && p.verification_status === 'verified' && ['collected', 'cleared'].includes(p.status))
+                  )
+                  .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+                const pendingVerificationPaid = activePayments
+                  .filter(
+                    (p) =>
+                      (p.payment_mode === 'upi' && p.verification_status === 'pending_verification') ||
+                      (p.payment_mode === 'cheque' && p.status === 'pending')
+                  )
+                  .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+                const totalCovered = realizedPaid + pendingVerificationPaid;
+
+                const isDelivered = d.status === 'delivered' || d.status === 'partial';
+                const delAmount = isDelivered
+                  ? Number(d.delivered_amount ?? d.total_amount ?? d.invoice?.net_amount ?? 0)
+                  : Number(d.total_amount ?? d.invoice?.net_amount ?? 0);
+                const remainingBalance = Math.max(0, delAmount - totalCovered);
+                const isPaid = isDelivered && realizedPaid >= delAmount && delAmount > 0;
+                const firstRealPay = activePayments[0];
+                const effectiveMode =
+                  (d.is_explicit_credit || d.payment_mode === 'credit') && remainingBalance > 0.01
+                    ? 'credit'
+                    : firstRealPay?.payment_mode || (isPaid ? 'cash' : d.payment_mode) || null;
+                const chequeNo = firstRealPay?.cheque_number || null;
+                const upiRef = firstRealPay?.reference_number || null;
+                const canComplete = d.status === 'pending' || d.status === 'out_for_delivery';
 
                 return (
                   <tr key={d.id}>
@@ -152,8 +197,9 @@ export function DeliveriesPage() {
                     <td>
                       <select
                         value={d.worker_id || ''}
+                        disabled={!canComplete}
                         onChange={(e) => workerMut.mutate({ id: d.id, workerId: e.target.value || null })}
-                        className="text-xs border border-surface-200 dark:border-surface-600 rounded px-2 py-1 bg-surface-50 dark:bg-surface-700 text-surface-800 dark:text-surface-200 focus:outline-none focus:ring-1 focus:ring-primary-500 cursor-pointer"
+                        className="text-xs border border-surface-200 dark:border-surface-600 rounded px-2 py-1 bg-surface-50 dark:bg-surface-700 text-surface-800 dark:text-surface-200 focus:outline-none focus:ring-1 focus:ring-primary-500 cursor-pointer disabled:opacity-60"
                       >
                         <option value="">Unassigned</option>
                         {workers.filter(w => w.status === 'active').map(w => (
@@ -166,7 +212,11 @@ export function DeliveriesPage() {
                     <td>
                       {effectiveMode === 'cash' ? (
                         <span className="text-xs font-semibold px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
-                          Cash Collected
+                          Cash
+                        </span>
+                      ) : effectiveMode === 'upi' ? (
+                        <span className="text-xs font-semibold px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+                          UPI {upiRef ? `(${upiRef.slice(0, 10)})` : ''}
                         </span>
                       ) : effectiveMode === 'cheque' ? (
                         <span className="text-xs font-semibold px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300">
@@ -175,6 +225,10 @@ export function DeliveriesPage() {
                       ) : effectiveMode === 'credit' ? (
                         <span className="text-xs font-semibold px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300">
                           Credit / Udhari
+                        </span>
+                      ) : effectiveMode === 'split' ? (
+                        <span className="text-xs font-semibold px-2 py-0.5 rounded bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300">
+                          Split
                         </span>
                       ) : (
                         <span className="text-xs text-surface-400">Pending</span>
@@ -185,13 +239,23 @@ export function DeliveriesPage() {
                         <StatusBadge status={d.status} />
                         {isPaid && (
                           <span className="text-[10px] bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 font-semibold px-1.5 py-0.5 rounded w-fit">
-                            Paid ({formatCurrency(totalPaid)})
+                            Paid ({formatCurrency(realizedPaid)})
+                          </span>
+                        )}
+                        {pendingVerificationPaid > 0 && (
+                          <span className="text-[10px] bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 font-semibold px-1.5 py-0.5 rounded w-fit">
+                            Pending Settlement ({formatCurrency(pendingVerificationPaid)})
+                          </span>
+                        )}
+                        {isDelivered && remainingBalance > 0 && !isPaid && (
+                          <span className="text-[10px] bg-surface-100 dark:bg-surface-700 text-surface-600 dark:text-surface-300 font-medium px-1.5 py-0.5 rounded w-fit">
+                            Unpaid: {formatCurrency(remainingBalance)}
                           </span>
                         )}
                       </div>
                     </td>
                     <td className="text-right">
-                      <div className="flex items-center justify-end gap-1">
+                      <div className="flex items-center justify-end gap-1 flex-wrap">
                         {d.status === 'pending' && (
                           <Button
                             size="sm"
@@ -202,35 +266,50 @@ export function DeliveriesPage() {
                             Dispatch
                           </Button>
                         )}
-                        {d.status === 'out_for_delivery' && (
+                        {canComplete && (
                           <Button
                             size="sm"
                             variant="primary"
                             icon={<CheckCircle2 className="h-3.5 w-3.5" />}
-                            onClick={() => statusMut.mutate({ id: d.id, status: 'delivered' })}
+                            onClick={() => setCompletingDelivery(d)}
                           >
-                            Mark Delivered
+                            Complete Delivery
                           </Button>
                         )}
-                        {d.status === 'delivered' && (
+                        {isDelivered && remainingBalance > 0 && !d.is_explicit_credit && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            icon={<Clock className="h-3.5 w-3.5 text-amber-600" />}
+                            loading={creditMut.isPending}
+                            onClick={() => creditMut.mutate(d)}
+                          >
+                            Mark Credit
+                          </Button>
+                        )}
+                        {isDelivered && (
                           <Button
                             size="sm"
                             variant="secondary"
                             icon={<DollarSign className="h-3.5 w-3.5 text-emerald-600" />}
-                            onClick={() => navigate(`/admin/payments?delivery_id=${d.id}&party_id=${d.party_id}&amount=${delAmount}`)}
+                            onClick={() =>
+                              navigate(`/admin/payments?delivery_id=${d.id}&party_id=${d.party_id}&amount=${remainingBalance > 0 ? remainingBalance : delAmount}`)
+                            }
                           >
-                            {effectiveMode ? 'View Payment' : 'Record Payment'}
+                            {remainingBalance > 0 ? 'Collect Payment' : 'Payments'}
                           </Button>
                         )}
-                        <button
-                          onClick={() => {
-                            if (window.confirm('Delete this delivery order?')) deleteMut.mutate(d.id);
-                          }}
-                          className="p-1 rounded text-surface-400 hover:text-red-500 hover:bg-surface-100 dark:hover:bg-surface-700 transition-colors ml-1"
-                          title="Delete Delivery"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
+                        {canComplete && (
+                          <button
+                            onClick={() => {
+                              if (window.confirm('Remove this pending delivery from route?')) deleteMut.mutate(d.id);
+                            }}
+                            className="p-1 rounded text-surface-400 hover:text-red-500 hover:bg-surface-100 dark:hover:bg-surface-700 transition-colors ml-1"
+                            title="Remove Pending Delivery"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -239,6 +318,13 @@ export function DeliveriesPage() {
             </tbody>
           </table>
         </div>
+      )}
+
+      {completingDelivery && (
+        <AdminCompleteDeliveryModal
+          delivery={completingDelivery}
+          onClose={() => setCompletingDelivery(null)}
+        />
       )}
     </div>
   );

@@ -26,14 +26,15 @@ export function WorkerPaymentsPage() {
   const [statusTab, setStatusTab] = useState<'all' | 'paid' | 'remaining'>('all');
   const [modalOpen, setModalOpen] = useState(false);
   const [showUpiQR, setShowUpiQR] = useState(false);
-  const [pendingUpiForm, setPendingUpiForm] = useState<typeof form | null>(null);
   const [upiPartyName, setUpiPartyName] = useState('');
+  const [formError, setFormError] = useState('');
 
   const [form, setForm] = useState({
     party_id: '',
     delivery_id: '',
     amount: 0,
     payment_mode: 'cash' as PaymentMode,
+    reference_number: '',
     cheque_number: '',
     cheque_date: '',
     cheque_bank: '',
@@ -64,28 +65,45 @@ export function WorkerPaymentsPage() {
     mutationFn: async (data: typeof form) => {
       return await createPayment({
         ...data,
+        reference_number: data.payment_mode === 'upi' ? data.reference_number.trim() : undefined,
+        cheque_number: data.payment_mode === 'cheque' ? data.cheque_number.trim() : undefined,
+        notes: data.notes.trim() || undefined,
         worker_id: workerId,
       });
     },
-    onSuccess: () => {
+    onSuccess: (_, vars) => {
       qc.invalidateQueries({ queryKey: ['worker-payments'] });
       qc.invalidateQueries({ queryKey: ['worker-performance-metrics'] });
-      qc.invalidateQueries({ queryKey: ['payments'] });
-      // Propagate to Master Command Center
-      qc.invalidateQueries({ queryKey: QK.masterOperations });
+      qc.invalidateQueries({ queryKey: ['worker-route-deliveries'] });
+      qc.invalidateQueries({ queryKey: QK.workerTodayRouteAny });
       qc.invalidateQueries({ queryKey: QK.payments });
-      toast.success('Payment collection recorded');
+      qc.invalidateQueries({ queryKey: QK.deliveries });
+      qc.invalidateQueries({ queryKey: QK.parties });
+      qc.invalidateQueries({ queryKey: QK.pendingCollections });
+      qc.invalidateQueries({ queryKey: QK.dashboardStats });
+      qc.invalidateQueries({ queryKey: QK.masterKpisAny });
+      qc.invalidateQueries({ queryKey: QK.masterOperations });
+      toast.success(
+        vars.payment_mode === 'upi'
+          ? 'Online/UPI payment recorded (Pending Admin Verification)'
+          : 'Payment collection recorded'
+      );
       closeModal();
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      setFormError(e.message);
+      toast.error(e.message);
+    },
   });
 
   function openCreate() {
+    setFormError('');
     setForm({
       party_id: '',
       delivery_id: '',
       amount: 0,
       payment_mode: 'cash',
+      reference_number: '',
       cheque_number: '',
       cheque_date: '',
       cheque_bank: '',
@@ -95,39 +113,48 @@ export function WorkerPaymentsPage() {
   }
 
   function closeModal() {
+    setFormError('');
     setModalOpen(false);
   }
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    setFormError('');
     if (!form.party_id) {
-      toast.error('Please select a customer / party');
+      const msg = 'Please select a customer / party';
+      setFormError(msg);
+      toast.error(msg);
       return;
     }
     if (!form.amount || form.amount <= 0) {
-      toast.error('Please enter a valid amount');
+      const msg = 'Please enter a valid amount';
+      setFormError(msg);
+      toast.error(msg);
       return;
     }
-    // If UPI/Online — show QR instead of saving directly
-    if (form.payment_mode === 'upi') {
-      const selectedParty = parties.find((p) => p.id === form.party_id);
-      setUpiPartyName(selectedParty?.name || '');
-      setPendingUpiForm({ ...form });
-      setModalOpen(false);
-      setShowUpiQR(true);
+    if (form.payment_mode === 'upi' && !form.reference_number.trim()) {
+      const msg = 'UPI Reference / UTR number is required for online/UPI payment.';
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (form.payment_mode === 'cheque' && !form.cheque_number.trim()) {
+      const msg = 'Cheque number is required for cheque payment.';
+      setFormError(msg);
+      toast.error(msg);
       return;
     }
     createMut.mutate(form);
   }
 
-  function handleUpiConfirm(refNumber?: string) {
-    if (!pendingUpiForm) return;
-    createMut.mutate({
-      ...pendingUpiForm,
-      notes: refNumber ? `UPI Ref: ${refNumber}` : pendingUpiForm.notes,
-    });
+  function handleUpiConfirm(refNumber: string) {
+    setForm((prev) => ({
+      ...prev,
+      reference_number: refNumber.trim(),
+    }));
+    setFormError('');
     setShowUpiQR(false);
-    setPendingUpiForm(null);
+    setModalOpen(true);
   }
 
   function getPaymentRouteId(p: Payment): string | null {
@@ -147,30 +174,52 @@ export function WorkerPaymentsPage() {
     return rId === selectedRouteId;
   });
 
+  function isUpiPendingVerif(p: Payment): boolean {
+    return (
+      p.payment_mode === 'upi' &&
+      !['reversed', 'bounced', 'cancelled', 'rejected'].includes(p.status) &&
+      (p.status === 'pending' || p.verification_status === 'pending_verification')
+    );
+  }
+
+  function isRealizedPayment(p: Payment): boolean {
+    if (p.payment_mode === 'cash') return p.status === 'collected' || p.status === 'cleared';
+    if (p.payment_mode === 'cheque') return p.status === 'cleared';
+    if (p.payment_mode === 'upi') {
+      return (
+        (p.status === 'collected' || p.status === 'cleared') &&
+        p.verification_status !== 'pending_verification' &&
+        p.verification_status !== 'rejected'
+      );
+    }
+    return false;
+  }
+
   // 2. Metrics for Worker's Selected Route
   const totalPaid = routeFiltered
-    .filter((p) => p.payment_mode !== 'credit')
+    .filter((p) => isRealizedPayment(p))
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
 
   const totalRemaining = routeFiltered
-    .filter((p) => p.payment_mode === 'credit')
+    .filter((p) => p.payment_mode === 'credit' || p.is_pending_credit)
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
 
   const totalCash = routeFiltered
-    .filter((p) => p.payment_mode === 'cash')
+    .filter((p) => p.payment_mode === 'cash' && isRealizedPayment(p))
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
 
   const totalChequeUpi = routeFiltered
-    .filter((p) => p.payment_mode === 'cheque' || p.payment_mode === 'upi')
+    .filter((p) => (p.payment_mode === 'cheque' || p.payment_mode === 'upi') && !['reversed', 'bounced', 'cancelled', 'rejected'].includes(p.status))
     .reduce((acc, p) => acc + Number(p.amount || 0), 0);
 
   // 3. Tab & Search Filter
   const finalFiltered = routeFiltered.filter((p) => {
-    if (statusTab === 'paid' && p.payment_mode === 'credit') return false;
-    if (statusTab === 'remaining' && p.payment_mode !== 'credit') return false;
+    if (statusTab === 'paid' && !isRealizedPayment(p) && !isUpiPendingVerif(p) && !(p.payment_mode === 'cheque' && p.status === 'pending')) return false;
+    if (statusTab === 'remaining' && p.payment_mode !== 'credit' && !p.is_pending_credit) return false;
 
     const matchesSearch =
       (p.party?.name ?? '').toLowerCase().includes(search.toLowerCase()) ||
+      (p.reference_number ?? '').toLowerCase().includes(search.toLowerCase()) ||
       (p.cheque_number ?? '').toLowerCase().includes(search.toLowerCase()) ||
       (p.party?.code ?? '').toLowerCase().includes(search.toLowerCase());
 
@@ -359,7 +408,20 @@ export function WorkerPaymentsPage() {
       ) : (
         <div className="space-y-2">
           {finalFiltered.map((p) => {
-            const isPaid = p.payment_mode !== 'credit';
+            const isPaid = isRealizedPayment(p);
+            const isUpiPending = isUpiPendingVerif(p);
+            const isCreditRow = p.payment_mode === 'credit' || p.is_pending_credit;
+            const statusText = isCreditRow
+              ? 'Credit / Udhar'
+              : isUpiPending
+              ? 'Pending Verification'
+              : p.payment_mode === 'upi' && p.verification_status === 'verified'
+              ? 'UPI Verified'
+              : p.status === 'rejected' || p.verification_status === 'rejected'
+              ? 'UPI Rejected'
+              : p.payment_mode === 'cheque' && p.status === 'pending'
+              ? 'Pending Cheque'
+              : `${p.payment_mode} (${p.status})`;
             const routeName =
               (p.delivery?.picklist?.route as any)?.name ||
               p.party?.route?.name ||
@@ -408,10 +470,10 @@ export function WorkerPaymentsPage() {
                       {formatCurrency(p.amount)}
                     </div>
                     <div className="text-[9px] font-bold text-surface-400 uppercase">
-                      {isPaid ? p.payment_mode : 'Credit / Udhar'}
+                      {statusText}
                     </div>
                   </div>
-                  {!isPaid && (
+                  {isCreditRow && (
                     <div className="flex items-center gap-1">
                       <button
                         onClick={() => {
@@ -435,11 +497,13 @@ export function WorkerPaymentsPage() {
                       </button>
                       <button
                         onClick={() => {
+                          setFormError('');
                           setForm({
                             party_id: p.party_id,
                             delivery_id: p.delivery_id || '',
                             amount: p.amount,
                             payment_mode: 'cash',
+                            reference_number: '',
                             cheque_number: '',
                             cheque_date: '',
                             cheque_bank: '',
@@ -472,7 +536,7 @@ export function WorkerPaymentsPage() {
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-surface-900 dark:text-white">Record Payment</h3>
-                  <p className="text-xs text-surface-500 dark:text-surface-400">Record cash/cheque/credit from party</p>
+                  <p className="text-xs text-surface-500 dark:text-surface-400">Record cash, cheque, or online/UPI from party</p>
                 </div>
               </div>
               <button
@@ -505,20 +569,51 @@ export function WorkerPaymentsPage() {
                 <label className="text-xs font-bold text-surface-700 dark:text-surface-300">Payment Mode</label>
                 <select
                   value={form.payment_mode}
-                  onChange={(e) => setForm({ ...form, payment_mode: e.target.value as PaymentMode })}
+                  onChange={(e) => {
+                    setFormError('');
+                    setForm({ ...form, payment_mode: e.target.value as PaymentMode });
+                  }}
                   className="w-full h-10 px-3 text-xs border border-surface-300 dark:border-surface-600 rounded-xl bg-white dark:bg-surface-900 text-surface-900 dark:text-surface-100 font-semibold"
                 >
                   <option value="cash">💵 Cash Collection</option>
                   <option value="cheque">🧾 Cheque Collection</option>
-                  <option value="upi">📲 Online / UPI (Show QR Code)</option>
-                  <option value="credit">📋 Credit / Udhar (Remaining)</option>
+                  <option value="upi">📲 Online / UPI (Manual UTR / QR)</option>
                 </select>
                 {form.payment_mode === 'upi' && (
-                  <div className="flex items-center gap-2 bg-orange-50 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-800/40 rounded-xl px-3 py-2 mt-1">
-                    <Wifi className="h-3.5 w-3.5 text-orange-500 flex-shrink-0" />
-                    <p className="text-[11px] text-orange-700 dark:text-orange-300 font-medium">
-                      Clicking <strong>Save Payment</strong> will show Sanghavi Traders' QR code for the customer to scan.
-                    </p>
+                  <div className="space-y-2 bg-orange-50 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-800/40 rounded-xl p-3 mt-1">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-bold text-orange-800 dark:text-orange-300 block">
+                        UPI Reference / UTR Number *
+                      </label>
+                      <input
+                        type="text"
+                        value={form.reference_number}
+                        onChange={(e) => {
+                          setFormError('');
+                          setForm({ ...form, reference_number: e.target.value });
+                        }}
+                        placeholder="e.g. 423512345678"
+                        required
+                        className="w-full h-9 px-3 text-xs font-mono border border-orange-300 dark:border-orange-700 rounded-lg bg-white dark:bg-surface-800 text-surface-900 dark:text-white"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[10px] text-orange-700 dark:text-orange-300 font-medium">
+                        Stays Pending Verification until Admin confirms.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const selectedParty = parties.find((p) => p.id === form.party_id);
+                          setUpiPartyName(selectedParty?.name || '');
+                          setModalOpen(false);
+                          setShowUpiQR(true);
+                        }}
+                        className="shrink-0 px-2.5 py-1 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Wifi className="h-3 w-3" /> Show QR
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -570,6 +665,12 @@ export function WorkerPaymentsPage() {
                 />
               </div>
 
+              {formError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                  {formError}
+                </div>
+              )}
+
               <div className="flex gap-2 pt-2">
                 <button
                   type="button"
@@ -593,13 +694,14 @@ export function WorkerPaymentsPage() {
       )}
 
       {/* ── UPI QR Overlay ────────────────────────────────────────────── */}
-      {showUpiQR && pendingUpiForm && (
+      {showUpiQR && (
         <UPIQRPayment
-          amount={pendingUpiForm.amount}
+          amount={form.amount}
           partyName={upiPartyName}
+          initialRefNumber={form.reference_number}
           onClose={() => {
             setShowUpiQR(false);
-            setModalOpen(true); // Re-open form if cancelled
+            setModalOpen(true);
           }}
           onMarkDone={handleUpiConfirm}
         />

@@ -117,6 +117,11 @@ export async function getRouteDeletePreview(id: string): Promise<RouteDeletePrev
     const { data, error } = await (supabase.rpc as any)('get_route_delete_preview', { p_route_id: id });
     if (!error && data) {
       const preview = data as any;
+      const backendCanDelete = preview.can_delete !== undefined ? Boolean(preview.can_delete) : true;
+      const canDelete = isOnline && backendCanDelete;
+      const blockReason = !isOnline
+        ? 'Cannot delete route while offline.'
+        : (preview.block_reason || null);
       return {
         route_id: preview.route_id || id,
         route_code: preview.route_code || '',
@@ -125,6 +130,7 @@ export async function getRouteDeletePreview(id: string): Promise<RouteDeletePrev
         assigned_worker_name: preview.assigned_worker_name || null,
         assignments_count: preview.assigned_worker_id ? 1 : 0,
         picklists_count: Number(preview.picklists || 0),
+        invoices_count: Number(preview.invoices || 0),
         deliveries_count: Number(preview.deliveries || 0),
         delivery_items_count: Number(preview.delivery_items || 0),
         payments_count: Number(preview.payments || 0),
@@ -135,8 +141,8 @@ export async function getRouteDeletePreview(id: string): Promise<RouteDeletePrev
         exceptions_count: Number(preview.exceptions || 0),
         parties_unlinked_count: Number(preview.parties_unlinked || 0),
         has_pending_offline_mutations: !isOnline,
-        can_delete: isOnline,
-        block_reason: !isOnline ? 'Cannot delete route while offline.' : null,
+        can_delete: canDelete,
+        block_reason: blockReason,
       };
     }
   } catch (err) {
@@ -154,10 +160,6 @@ export async function getRouteDeletePreview(id: string): Promise<RouteDeletePrev
       if (plIds.length > 0) {
         const { data: dPl } = await supabase.from('deliveries').select('id').in('picklist_id', plIds);
         deliveries = dPl || [];
-      }
-      const { data: dRoute } = await supabase.from('deliveries').select('id').eq('route_id', id);
-      for (const d of dRoute || []) {
-        if (!deliveries.some((x) => x.id === d.id)) deliveries.push(d);
       }
       const delIds = deliveries.map((d) => d.id);
 
@@ -265,9 +267,11 @@ export async function getRouteDeletePreview(id: string): Promise<RouteDeletePrev
 
 export async function deleteRoute(
   id: string,
-  force: boolean = true,
-  hardDelete: boolean = true,
-  actor?: ActorInfo
+  _force: boolean = true,
+  _hardDelete: boolean = true,
+  actor?: ActorInfo,
+  confirmText: string = 'DELETE ROUTE',
+  reason?: string
 ): Promise<void> {
   // 1. Guard against offline deletion
   const isOnline = typeof window === 'undefined' || typeof navigator === 'undefined' || navigator.onLine !== false;
@@ -283,153 +287,33 @@ export async function deleteRoute(
     }
   }
 
-  // 2.5 Guard: Live routes with financial/operational history MUST NOT be hard deleted
+  // 2.5 Eligibility check matching authoritative backend rules:
+  // Unused imported picklists/invoices/pending deliveries are eligible ONLY when no
+  // payments, ledger entries, allocations, completed/settled deliveries, expenses,
+  // inventory movements, stock exceptions, or reconciled states exist.
   const preview = await getRouteDeletePreview(id).catch(() => null);
-  const routeName = preview?.route_name || '';
-  const routeCode = preview?.route_code || '';
-  const isTestRoute =
-    /^(TEST|DEMO|VERIF|SAMPLE)/i.test(routeCode) ||
-    /^(TEST|DEMO|VERIF|SAMPLE)/i.test(routeName) ||
-    id.toLowerCase().includes('test') ||
-    isMockMode();
-  const hasFinancialOrOperationalHistory =
-    (preview?.payments_count || 0) > 0 ||
-    (preview?.financial_records_count || 0) > 0 ||
-    (preview?.deliveries_count || 0) > 0 ||
-    (preview?.picklists_count || 0) > 0;
-
-  if (!isTestRoute && hasFinancialOrOperationalHistory) {
+  if (preview && !preview.can_delete) {
     throw new Error(
-      `LIVE ROUTE HARD DELETE BLOCKED: Route "${routeName}" contains live financial/operational history. Permanent deletion is blocked to protect historical audit records. Please ARCHIVE this route instead.`
+      preview.block_reason ||
+      `LIVE ROUTE HARD DELETE BLOCKED: Route "${preview.route_name}" contains live financial/operational history. Please ARCHIVE this route instead.`
     );
   }
 
-  // 3. Server-side deletion via RPC or direct PostgREST dependency order
-  let rpcSuccess = false;
-  try {
-    const { error: rpcError } = await (supabase.rpc as any)('hard_delete_route', { p_route_id: id });
-    if (!rpcError) {
-      rpcSuccess = true;
-    } else if (rpcError.code === '42501' || rpcError.message?.includes('Unauthorized')) {
-      throw new Error(rpcError.message || 'Unauthorized: Only Admin or Master can delete routes.');
-    } else {
-      // Try delete_route RPC with p_hard_delete parameter
-      const { error: delRpcError } = await (supabase.rpc as any)('delete_route', {
-        p_route_id: id,
-        p_force: force,
-        p_hard_delete: hardDelete,
-      });
-      if (!delRpcError) {
-        rpcSuccess = true;
-      }
+  // 3. Authoritative server-side atomic deletion via hard_delete_route RPC
+  if (!isMockMode()) {
+    const { error: rpcError } = await (supabase.rpc as any)('hard_delete_route', {
+      p_route_id: id,
+      p_confirm: confirmText,
+      p_reason: reason?.trim() || null,
+    });
+    if (rpcError) {
+      throw new Error(rpcError.message || 'Route deletion rejected by backend.');
     }
-  } catch (err: any) {
-    if (err.message?.includes('Unauthorized')) throw err;
+    return;
   }
 
-  // If server RPC was not executed or not available, execute direct PostgREST cleanup in dependency order
-  if (!rpcSuccess) {
-    try {
-      // Discover picklists on this route
-      const { data: plRes } = await supabase.from('picklists').select('id').eq('route_id', id);
-      const plIds = (plRes || []).map((p: any) => p.id);
-
-      // Discover deliveries on this route
-      let delIds: string[] = [];
-      if (plIds.length > 0) {
-        const { data: dPl } = await supabase.from('deliveries').select('id').in('picklist_id', plIds);
-        delIds = (dPl || []).map((d: any) => d.id);
-      }
-      const { data: dRoute } = await supabase.from('deliveries').select('id').eq('route_id', id);
-      for (const d of dRoute || []) {
-        if (!delIds.includes(d.id)) delIds.push(d.id);
-      }
-
-      // Step 1: Delete party financial ledger records for this route
-      await supabase.from('party_financial_ledger').delete().eq('route_id', id);
-      if (plIds.length > 0) {
-        await supabase.from('party_financial_ledger').delete().in('picklist_id', plIds);
-      }
-      if (delIds.length > 0) {
-        await supabase.from('party_financial_ledger').delete().in('delivery_id', delIds);
-      }
-
-      // Step 2: Delete payments
-      await supabase.from('payments').delete().eq('route_id', id);
-      if (plIds.length > 0) {
-        await supabase.from('payments').delete().in('picklist_id', plIds);
-      }
-      if (delIds.length > 0) {
-        await supabase.from('payments').delete().in('delivery_id', delIds);
-      }
-
-      // Step 3: Delete expenses
-      await supabase.from('expenses').delete().eq('route_id', id);
-      if (plIds.length > 0) {
-        await supabase.from('expenses').delete().in('picklist_id', plIds);
-      }
-
-      // Step 4: Delete route stock exceptions
-      await supabase.from('route_stock_exceptions').delete().eq('route_id', id);
-      if (plIds.length > 0) {
-        await supabase.from('route_stock_exceptions').delete().in('picklist_id', plIds);
-      }
-
-      // Step 5: Delete route-owned inventory movements ONLY (NEVER purchase_inward or sap_sales_baseline)
-      await supabase
-        .from('inventory_movements')
-        .delete()
-        .eq('route_id', id)
-        .not('movement_type', 'in', '("purchase_inward","sap_sales_baseline","opening_balance")');
-      if (plIds.length > 0) {
-        await supabase
-          .from('inventory_movements')
-          .delete()
-          .in('picklist_id', plIds)
-          .not('movement_type', 'in', '("purchase_inward","sap_sales_baseline","opening_balance")');
-      }
-
-      // Step 6: Delete delivery items
-      if (delIds.length > 0) {
-        await supabase.from('delivery_items').delete().in('delivery_id', delIds);
-      }
-
-      // Step 7: Delete deliveries
-      if (delIds.length > 0) {
-        await supabase.from('deliveries').delete().in('id', delIds);
-      }
-      await supabase.from('deliveries').delete().eq('route_id', id);
-
-      // Step 8: Delete picklist items & picklists
-      if (plIds.length > 0) {
-        try {
-          await supabase.from('picklist_load_items').delete().in('picklist_id', plIds);
-        } catch {}
-        try {
-          await supabase.from('picklist_parties').delete().in('picklist_id', plIds);
-        } catch {}
-        await supabase.from('picklist_items').delete().in('picklist_id', plIds);
-        await supabase.from('picklists').delete().in('id', plIds);
-      }
-
-      // Step 9: Preserve Parties (unlink route_id = NULL)
-      await supabase.from('parties').update({ route_id: null, updated_at: new Date().toISOString() }).eq('route_id', id);
-
-      // Step 10: Delete Route itself
-      const { error: delError } = await supabase.from('routes').delete().eq('id', id);
-      if (delError && !delError.message?.includes('0 rows')) {
-        // If trigger blocked direct delete, decouple route_id
-        await supabase.from('routes').update({ status: 'archived', updated_at: new Date().toISOString() }).eq('id', id);
-      }
-    } catch (directErr: any) {
-      console.warn('[ROUTE] Direct deletion encountered error, syncing local store:', directErr);
-    }
-  }
-
-  // 4. Synchronize local store (atomic deletion of route & route-owned data, preserving shared masters)
-  if (isMockMode()) {
-    mockStore.deleteRoute(id, force, hardDelete);
-  }
+  // Mock-mode local cleanup
+  mockStore.deleteRoute(id, _force, _hardDelete);
 }
 
 export async function archiveRoute(id: string): Promise<Route | undefined> {

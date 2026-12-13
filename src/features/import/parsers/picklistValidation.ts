@@ -14,8 +14,12 @@ export interface InvoiceTableCheckInput {
   rowNets: number[];
   /** Highest "Sr No" seen on a parsed row (rows are numbered 1..N) */
   lastSrNo: number | null;
-  /** Every "Total:" row found in the invoice table (one per page, or a single grand total) */
+  /** Every "Total:" / "0 Total:" row found in the invoice table (one per page, or a single grand total) */
   printedTotals: number[];
+  /** Page 1 footer "Total Value : X INR" when present */
+  footerTotalValue?: number | null;
+  /** Page 1 footer "No. of Invoices : N" when present */
+  expectedInvoiceCount?: number | null;
 }
 
 /**
@@ -23,7 +27,13 @@ export interface InvoiceTableCheckInput {
  * lost (wrapped name, split line, misread digit) - only that the numbers no longer add up.
  */
 export function validateInvoiceTable(input: InvoiceTableCheckInput): PicklistValidation {
-  const { rowNets, lastSrNo, printedTotals } = input;
+  const {
+    rowNets,
+    lastSrNo,
+    printedTotals,
+    footerTotalValue = null,
+    expectedInvoiceCount = null,
+  } = input;
   const rowCount = rowNets.length;
   const parsedTotal = round2(rowNets.reduce((a, b) => a + b, 0));
   const issues: string[] = [];
@@ -36,12 +46,12 @@ export function validateInvoiceTable(input: InvoiceTableCheckInput): PicklistVal
   }
 
   // Accept either a single grand total, or per-page sub-totals that add up to the parsed sum.
-  let totalOk: boolean | null = null;
+  let parsedMatchesTableTotal: boolean | null = null;
   if (printedTotal !== null && rowCount > 0) {
-    totalOk =
+    parsedMatchesTableTotal =
       Math.abs(parsedTotal - printedTotal) <= TOTAL_TOLERANCE ||
       (printedSum !== null && Math.abs(parsedTotal - printedSum) <= TOTAL_TOLERANCE);
-    if (!totalOk) {
+    if (!parsedMatchesTableTotal) {
       const diff = round2(parsedTotal - printedTotal);
       issues.push(
         `The ${rowCount} parsed rows add up to \u20B9${fmt(parsedTotal)} but the printed Total row says ` +
@@ -49,7 +59,29 @@ export function validateInvoiceTable(input: InvoiceTableCheckInput): PicklistVal
       );
     }
   } else if (printedTotal === null && rowCount > 0) {
-    issues.push('The printed Total row was not found, so the Net Payable sum could not be verified.');
+    issues.push('The printed invoice table Total row was not found, so the Net Payable sum could not be verified.');
+  }
+
+  let parsedMatchesFooterTotal: boolean | null = null;
+  let tableMatchesFooterTotal: boolean | null = null;
+  if (footerTotalValue !== null && footerTotalValue > 0 && rowCount > 0) {
+    parsedMatchesFooterTotal = Math.abs(parsedTotal - footerTotalValue) <= TOTAL_TOLERANCE;
+    if (!parsedMatchesFooterTotal) {
+      const diff = round2(parsedTotal - footerTotalValue);
+      issues.push(
+        `Parsed rows total \u20B9${fmt(parsedTotal)} does not match Page 1 Total Value \u20B9${fmt(footerTotalValue)} (difference \u20B9${fmt(diff)}).`
+      );
+    }
+    if (printedTotal !== null) {
+      tableMatchesFooterTotal =
+        Math.abs(printedTotal - footerTotalValue) <= TOTAL_TOLERANCE ||
+        (printedSum !== null && Math.abs(printedSum - footerTotalValue) <= TOTAL_TOLERANCE);
+      if (!tableMatchesFooterTotal) {
+        issues.push(
+          `Invoice table Total row (\u20B9${fmt(printedTotal)}) disagrees with Page 1 Total Value (\u20B9${fmt(footerTotalValue)}).`
+        );
+      }
+    }
   }
 
   let rowsOk = true;
@@ -58,10 +90,46 @@ export function validateInvoiceTable(input: InvoiceTableCheckInput): PicklistVal
     issues.push(`The last serial number is ${lastSrNo} but ${rowCount} invoice rows were parsed.`);
   }
 
-  let status: PicklistValidation['status'];
-  if (rowCount === 0 || totalOk === false || !rowsOk) status = 'mismatch';
-  else if (totalOk === null) status = 'unverified';
-  else status = 'verified';
+  let invoiceCountMatchesFooter: boolean | null = null;
+  if (expectedInvoiceCount !== null && expectedInvoiceCount > 0) {
+    invoiceCountMatchesFooter = rowCount === expectedInvoiceCount;
+    if (!invoiceCountMatchesFooter) {
+      issues.push(`Page 1 header states ${expectedInvoiceCount} invoices, but ${rowCount} invoice rows were parsed.`);
+    }
+  }
 
-  return { status, parsedTotal, printedTotal, rowCount, expectedRows: lastSrNo, issues };
+  let status: PicklistValidation['status'];
+  if (
+    rowCount === 0 ||
+    parsedMatchesTableTotal === false ||
+    parsedMatchesFooterTotal === false ||
+    tableMatchesFooterTotal === false ||
+    invoiceCountMatchesFooter === false ||
+    !rowsOk
+  ) {
+    status = 'mismatch';
+  } else if (parsedMatchesTableTotal === null || (footerTotalValue !== null && parsedMatchesFooterTotal === null)) {
+    status = 'unverified';
+  } else {
+    status = 'verified';
+  }
+
+  return {
+    status,
+    parsedTotal,
+    printedTotal,
+    footerTotalValue,
+    rowCount,
+    expectedRows: lastSrNo,
+    expectedInvoiceCount,
+    checks: {
+      parsedMatchesTableTotal,
+      parsedMatchesFooterTotal,
+      tableMatchesFooterTotal,
+      invoiceCountMatchesFooter,
+      parsedMatchesBillsTotal: null,
+      billsCountMatchesPicklist: null,
+    },
+    issues,
+  };
 }

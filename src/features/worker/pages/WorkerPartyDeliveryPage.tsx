@@ -24,6 +24,11 @@ import { getDeliveryDetail, completePartyDelivery } from '../services/workerRout
 import { getOfficialProductName } from '@/features/products/data/productMaster';
 import { isCanonicalSkuFormat } from '@/features/products/services/skuResolutionService';
 import { formatCurrency } from '@/shared/utils/format';
+import {
+  calculateDeliveryValuation,
+  computeDeliveryPaymentCoverage,
+  round2,
+} from '@/shared/utils/deliveryValuation';
 import { UPIQRPayment } from '@/shared/ui/UPIQRPayment';
 import type { PaymentMode } from '@/lib/database.types';
 
@@ -124,14 +129,10 @@ export function WorkerPartyDeliveryPage() {
     toast.info('All items set to Refused (Remaining in vehicle)');
   };
 
-  // Calculations
-  const officialBillTotal = Number(delivery?.total_amount || delivery?.invoice?.net_amount || 0);
-  const fullOrderedPreTax = items.reduce(
-    (sum, item) => sum + Number(item.ordered_qty || 0) * Number(item.rate || 0),
-    0
-  );
+  // Calculations — authoritative SAP net payable & item net amounts (matching Admin & backend RPC)
+  const officialBillTotal = Number(delivery?.invoice?.net_amount || delivery?.total_amount || 0);
 
-  const currentDeliveredPreTax = items.reduce((sum, item) => {
+  const valuationItems = items.map((item) => {
     const defaultDelivered =
       item.delivered_qty !== undefined && item.delivered_qty !== null && delivery?.status === 'partial'
         ? Number(item.delivered_qty)
@@ -141,27 +142,28 @@ export function WorkerPartyDeliveryPage() {
         ? Number(item.delivered_free_qty)
         : Number(item.free_quantity || 0);
     const disp = getDisp(item.id, defaultDelivered, defaultFree);
-    return sum + disp.delivered_qty * Number(item.rate || 0);
-  }, 0);
+    return {
+      ordered_qty: Number(item.ordered_qty || 0),
+      delivered_qty: disp.delivered_qty,
+      free_quantity: Number(item.free_quantity || 0),
+      delivered_free_qty: disp.delivered_free_qty,
+      rate: Number(item.rate || 0),
+      amount: Number(item.ordered_amount ?? item.amount ?? 0),
+      ordered_amount: item.ordered_amount != null ? Number(item.ordered_amount) : Number(item.amount ?? 0),
+    };
+  });
 
-  let deliveredTotal = officialBillTotal;
-  if (officialBillTotal > 0 && fullOrderedPreTax > 0 && currentDeliveredPreTax < fullOrderedPreTax) {
-    const ratio = currentDeliveredPreTax / fullOrderedPreTax;
-    deliveredTotal = Math.round(officialBillTotal * ratio * 100) / 100;
-  } else if (officialBillTotal === 0) {
-    deliveredTotal = currentDeliveredPreTax;
-  }
+  const { deliveredTotal } = calculateDeliveryValuation({
+    officialBillTotal,
+    items: valuationItems,
+  });
+
+  const existingPaid = computeDeliveryPaymentCoverage(delivery?.payments).totalCovered;
+  const remainingPayable = Math.max(0, round2(deliveredTotal - existingPaid));
 
   // Pre-fill payment amount when transitioning
   const handleProceedToPayment = () => {
-    // Validate canonical SKU and product identity (Rule A & Rule D)
-    for (const item of items) {
-      if (!item.sku || !isCanonicalSkuFormat(item.sku)) {
-        toast.error(`Product identity unresolved for item '${item.product_name || item.sku || 'Unknown'}' — Admin review required.`);
-        return;
-      }
-    }
-
+    // Allow invoice delivery & payment collection even if an SKU awaits Admin resolution
     // Validate quantities
     for (const item of items) {
       const defaultDelivered =
@@ -192,7 +194,7 @@ export function WorkerPartyDeliveryPage() {
     }
 
     if (!paymentAmount || Number(paymentAmount) === 0) {
-      setPaymentAmount(String(deliveredTotal));
+      setPaymentAmount(String(remainingPayable));
     }
     setStep('payment');
   };
@@ -200,13 +202,6 @@ export function WorkerPartyDeliveryPage() {
   const completeMut = useMutation({
     mutationFn: async () => {
       if (!delivery || !profile) throw new Error('Missing delivery or profile data');
-
-      // Defensive pre-submission identity check
-      for (const item of items) {
-        if (!item.sku || !isCanonicalSkuFormat(item.sku)) {
-          throw new Error(`Product identity unresolved for item '${item.product_name || item.sku || 'Unknown'}' — Admin review required.`);
-        }
-      }
 
       const deliveredItemsPayload = items.map((item) => {
         const defaultDelivered =
@@ -254,8 +249,8 @@ export function WorkerPartyDeliveryPage() {
         const upiAmt = Number(splitUpiAmount || 0);
         const totalSplit = cashAmt + upiAmt;
 
-        if (totalSplit > deliveredTotal) {
-          throw new Error(`Total split payment (₹${totalSplit}) exceeds delivered commercial value (₹${deliveredTotal})`);
+        if (totalSplit > remainingPayable + 0.01) {
+          throw new Error(`Total split payment (₹${totalSplit}) exceeds remaining payable balance (₹${remainingPayable})`);
         }
 
         if (upiAmt > 0 && !splitUpiReference.trim()) {
@@ -292,9 +287,9 @@ export function WorkerPartyDeliveryPage() {
             throw new Error('Cheque number is required for cheque payment');
           }
         }
-        primaryAmount = paymentMode === 'credit' ? 0 : Number(paymentAmount) >= 0 ? Number(paymentAmount) : deliveredTotal;
-        if (primaryAmount > deliveredTotal) {
-          throw new Error(`Payment amount (₹${primaryAmount}) exceeds delivered commercial value (₹${deliveredTotal})`);
+        primaryAmount = paymentMode === 'credit' ? 0 : Number(paymentAmount) >= 0 ? Number(paymentAmount) : remainingPayable;
+        if (primaryAmount > remainingPayable + 0.01) {
+          throw new Error(`Payment amount (₹${primaryAmount}) exceeds remaining payable balance (₹${remainingPayable})`);
         }
       }
 
@@ -319,14 +314,29 @@ export function WorkerPartyDeliveryPage() {
 
       return await completePartyDelivery(offlinePayload);
     },
-    onSuccess: () => {
+    onSuccess: (res: any) => {
       qc.invalidateQueries({ queryKey: ['worker-route-deliveries'] });
       qc.invalidateQueries({ queryKey: ['worker-today-route'] });
       qc.invalidateQueries({ queryKey: ['delivery-detail'] });
-      // Propagate delivery completion to Admin and Master
-      qc.invalidateQueries({ queryKey: QK.masterOperations });
+      qc.invalidateQueries({ queryKey: ['worker-payments'] });
+      qc.invalidateQueries({ queryKey: ['worker-performance-metrics'] });
+      qc.invalidateQueries({ queryKey: ['worker-history'] });
       qc.invalidateQueries({ queryKey: QK.deliveries });
-      toast.success('Delivery recorded in inventory ledger!');
+      qc.invalidateQueries({ queryKey: QK.payments });
+      qc.invalidateQueries({ queryKey: QK.parties });
+      qc.invalidateQueries({ queryKey: QK.picklists });
+      qc.invalidateQueries({ queryKey: QK.routes });
+      qc.invalidateQueries({ queryKey: QK.pendingCollections });
+      qc.invalidateQueries({ queryKey: QK.dashboardStats });
+      qc.invalidateQueries({ queryKey: QK.masterOperations });
+      qc.invalidateQueries({ queryKey: QK.masterKpisAny });
+      qc.invalidateQueries({ queryKey: QK.masterInventory });
+      qc.invalidateQueries({ queryKey: QK.unmappedSkus });
+      toast.success(
+        res?.unresolved_sku_deferred
+          ? 'Delivery recorded! Unresolved SKU stock movements deferred for Admin mapping.'
+          : 'Delivery recorded in ledger!'
+      );
       navigate('/w/route');
     },
     onError: (e: Error) => toast.error(e.message),
@@ -724,6 +734,22 @@ export function WorkerPartyDeliveryPage() {
                 {formatCurrency(deliveredTotal)}
               </span>
             </div>
+            {existingPaid > 0 && (
+              <>
+                <div className="flex justify-between text-xs">
+                  <span className="text-surface-500 dark:text-surface-400">Already Recorded / Covered</span>
+                  <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                    -{formatCurrency(existingPaid)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-xs pt-1 border-t border-surface-100 dark:border-surface-700">
+                  <span className="font-semibold text-surface-700 dark:text-surface-200">Remaining Payable</span>
+                  <span className="font-bold text-blue-600 dark:text-blue-400">
+                    {formatCurrency(remainingPayable)}
+                  </span>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Single vs Split payment toggle */}
@@ -744,8 +770,9 @@ export function WorkerPartyDeliveryPage() {
               onClick={() => {
                 setIsSplitMode(true);
                 if (!splitCashAmount && !splitUpiAmount) {
-                  setSplitCashAmount(String(Math.round(deliveredTotal / 2)));
-                  setSplitUpiAmount(String(deliveredTotal - Math.round(deliveredTotal / 2)));
+                  const half = Math.round(remainingPayable / 2);
+                  setSplitCashAmount(String(half));
+                  setSplitUpiAmount(String(round2(remainingPayable - half)));
                 }
               }}
               className={`flex-1 py-1.5 text-xs font-bold rounded-lg transition-all ${
@@ -781,9 +808,6 @@ export function WorkerPartyDeliveryPage() {
                           setPaymentAmount('0');
                         } else {
                           setPaymentAmount(String(deliveredTotal));
-                        }
-                        if (mode === 'upi') {
-                          setShowUpiQR(true);
                         }
                       }}
                       className={`p-2.5 rounded-xl border-2 text-center transition-all cursor-pointer ${
@@ -1044,17 +1068,18 @@ export function WorkerPartyDeliveryPage() {
       {/* ── UPI QR Code Overlay Modal ─────────────────────────────────────── */}
       {showUpiQR && (
         <UPIQRPayment
-          amount={Number(paymentAmount) || deliveredTotal}
+          amount={isSplitMode ? (Number(splitUpiAmount) || 0) : (Number(paymentAmount) || deliveredTotal)}
           partyName={delivery.party?.name}
+          initialRefNumber={isSplitMode ? splitUpiReference : upiReference}
           onClose={() => setShowUpiQR(false)}
           onMarkDone={(refNumber) => {
             setShowUpiQR(false);
-            if (refNumber) {
-              setPaymentNotes((prev) =>
-                prev ? `${prev} | UPI Ref: ${refNumber}` : `UPI Ref: ${refNumber}`
-              );
+            if (isSplitMode) {
+              setSplitUpiReference(refNumber);
+            } else {
+              setUpiReference(refNumber);
             }
-            toast.success('UPI Payment verified! You can complete delivery now.');
+            toast.success('UPI UTR saved! Tap Confirm & Complete Delivery to finish.');
           }}
         />
       )}

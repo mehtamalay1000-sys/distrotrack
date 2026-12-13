@@ -182,14 +182,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
 
         // ── 1. MASTER LOGIN ─────────────────────────────────────────
-        // Authenticates against GoTrue with Master credentials
+        // Authenticates against GoTrue with Master credentials + rate limit check
         if (role === 'master') {
+          const { error: rateErr } = await supabase.rpc('check_pin_rate_limit', {
+            p_identifier: 'master',
+            p_max_attempts: 5,
+            p_window: '15 minutes',
+          });
+          if (rateErr) {
+            return { error: rateErr.message };
+          }
+
           const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
             email: 'master@distrotrack.local',
             password: cleanPin,
           });
 
           if (authError || !authData.session || !authData.user) {
+            void supabase.rpc('record_pin_attempt', { p_identifier: 'master', p_actor_type: 'master', p_success: false });
             void logEvent('master-001', 'Master Administrator', 'master', 'auth', 'failed_login', 'failure', 'Incorrect Master PIN');
             return { error: 'Incorrect Master PIN. Please try again.' };
           }
@@ -197,9 +207,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           const prof = await fetchProfileForUser(authData.user);
           if (!prof || prof.role !== 'master') {
             await supabase.auth.signOut();
+            void supabase.rpc('record_pin_attempt', { p_identifier: 'master', p_actor_type: 'master', p_success: false });
             return { error: 'Master profile authorization failed. Contact system administrator.' };
           }
 
+          void supabase.rpc('record_pin_attempt', { p_identifier: 'master', p_actor_type: 'master', p_success: true });
           setSession(authData.session);
           setProfile(prof);
           void logEvent(authData.user.id, prof.full_name, 'master', 'auth', 'login', 'success', 'Master authenticated via Supabase Auth');
@@ -207,9 +219,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
 
         // ── 2. ADMIN LOGIN ──────────────────────────────────────────
-        // Authenticates against GoTrue with Admin credentials.
+        // Authenticates against GoTrue with Admin credentials + PIN rate limit.
         // Also checks Master PIN if Master oversight is invoked on the Admin screen.
         if (role === 'owner') {
+          const adminIdentifier = `admin:${userId}`;
+          const { error: rateErr } = await supabase.rpc('check_pin_rate_limit', {
+            p_identifier: adminIdentifier,
+            p_max_attempts: 5,
+            p_window: '15 minutes',
+          });
+          if (rateErr) {
+            return { error: rateErr.message };
+          }
+
           const adminEmail = `admin.${userId}@distrotrack.local`;
           const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
             email: adminEmail,
@@ -220,8 +242,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             const prof = await fetchProfileForUser(authData.user);
             if (!prof || prof.role !== 'owner') {
               await supabase.auth.signOut();
+              void supabase.rpc('record_pin_attempt', { p_identifier: adminIdentifier, p_actor_type: 'admin', p_success: false });
               return { error: 'Admin profile authorization failed.' };
             }
+            void supabase.rpc('record_pin_attempt', { p_identifier: adminIdentifier, p_actor_type: 'admin', p_success: true });
             setSession(authData.session);
             setProfile(prof);
             void logEvent(authData.user.id, prof.full_name, 'owner', 'auth', 'login', 'success', 'Admin authenticated via Supabase Auth');
@@ -238,21 +262,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             const prof = await fetchProfileForUser(masterData.user);
             if (!prof || prof.role !== 'master') {
               await supabase.auth.signOut();
+              void supabase.rpc('record_pin_attempt', { p_identifier: adminIdentifier, p_actor_type: 'admin', p_success: false });
               return { error: 'Master profile authorization failed.' };
             }
+            void supabase.rpc('record_pin_attempt', { p_identifier: adminIdentifier, p_actor_type: 'admin', p_success: true });
             setSession(masterData.session);
             setProfile(prof);
             void logEvent(masterData.user.id, prof.full_name, 'master', 'auth', 'login', 'success', 'Master authenticated via Admin screen');
             return { error: null };
           }
 
+          void supabase.rpc('record_pin_attempt', { p_identifier: adminIdentifier, p_actor_type: 'admin', p_success: false });
           void logEvent(userId, 'Unknown Admin', 'owner', 'auth', 'failed_login', 'failure', 'Incorrect Admin PIN');
           return { error: 'Incorrect PIN. Please try again.' };
         }
 
         // ── 3. WORKER / SALESMAN LOGIN ──────────────────────────────
-        // Server-side authentication via GoTrue. Plaintext PIN is NEVER queried by browser.
+        // Server-side authentication via GoTrue + PIN rate limiting.
         if (role === 'worker') {
+          const workerIdentifier = `worker:${userId}`;
+          const { error: rateErr } = await supabase.rpc('check_pin_rate_limit', {
+            p_identifier: workerIdentifier,
+            p_max_attempts: 5,
+            p_window: '15 minutes',
+          });
+          if (rateErr) {
+            return { error: rateErr.message };
+          }
+
           const workerEmail = `worker.${userId}@distrotrack.local`;
           const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
             email: workerEmail,
@@ -260,6 +297,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           });
 
           if (authError || !authData.session || !authData.user) {
+            void supabase.rpc('record_pin_attempt', { p_identifier: workerIdentifier, p_actor_type: 'worker', p_success: false });
             void logEvent(userId, 'Unknown Worker', 'worker', 'auth', 'failed_login', 'failure', 'Incorrect Worker PIN');
             return { error: 'Incorrect PIN. Please try again.' };
           }
@@ -267,9 +305,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           const prof = await fetchProfileForUser(authData.user);
           if (!prof || prof.role !== 'worker') {
             await supabase.auth.signOut();
+            void supabase.rpc('record_pin_attempt', { p_identifier: workerIdentifier, p_actor_type: 'worker', p_success: false });
             return { error: 'Worker profile authorization failed.' };
           }
 
+          void supabase.rpc('record_pin_attempt', { p_identifier: workerIdentifier, p_actor_type: 'worker', p_success: true });
           setSession(authData.session);
           setProfile(prof);
           void logEvent(authData.user.id, prof.full_name, 'worker', 'auth', 'login', 'success', 'Worker authenticated via Supabase Auth');
@@ -285,53 +325,42 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     []
   );
 
-  // ── Fetch available users (public metadata only — NO credentials) ─
+  // ── Fetch available users via anon-safe directory RPC (never exposes PINs/PII) ─
 
   const getAvailableWorkers = useCallback(async (): Promise<Pick<Worker, 'id' | 'name' | 'phone'>[]> => {
-    try {
-      const { data } = await supabase
-        .from('workers')
-        .select('id, name, phone')
-        .eq('status', 'active')
-        .order('name');
-
-      const seen = new Set<string>();
-      const uniqueWorkers: Pick<Worker, 'id' | 'name' | 'phone'>[] = [];
-      for (const w of (data || [])) {
-        const key = w.name.toLowerCase().trim();
-        if (!seen.has(key)) {
-          seen.add(key);
-          uniqueWorkers.push(w as Pick<Worker, 'id' | 'name' | 'phone'>);
-        }
-      }
-      return uniqueWorkers;
-    } catch {
-      return [];
+    const { data, error } = await supabase.rpc('get_login_directory', { p_role: 'worker' });
+    if (error) {
+      throw new Error(`Unable to fetch worker login directory: ${error.message}`);
     }
+
+    const seen = new Set<string>();
+    const uniqueWorkers: Pick<Worker, 'id' | 'name' | 'phone'>[] = [];
+    for (const w of ((data || []) as Array<{ id: string; name: string }>)) {
+      const key = String(w.name || '').toLowerCase().trim();
+      if (!seen.has(key)) {
+        seen.add(key);
+        uniqueWorkers.push({ id: w.id, name: w.name, phone: null });
+      }
+    }
+    return uniqueWorkers;
   }, []);
 
   const getAvailableAdmins = useCallback(async (): Promise<Pick<PinUser, 'id' | 'name' | 'phone'>[]> => {
-    try {
-      const { data } = await supabase
-        .from('pin_users')
-        .select('id, name, phone')
-        .eq('status', 'active')
-        .eq('role', 'owner')
-        .order('name');
-
-      const seen = new Set<string>();
-      const uniqueAdmins: Pick<PinUser, 'id' | 'name' | 'phone'>[] = [];
-      for (const a of (data || [])) {
-        const key = a.name.toLowerCase().trim();
-        if (!seen.has(key)) {
-          seen.add(key);
-          uniqueAdmins.push(a as Pick<PinUser, 'id' | 'name' | 'phone'>);
-        }
-      }
-      return uniqueAdmins;
-    } catch {
-      return [];
+    const { data, error } = await supabase.rpc('get_login_directory', { p_role: 'owner' });
+    if (error) {
+      throw new Error(`Unable to fetch admin login directory: ${error.message}`);
     }
+
+    const seen = new Set<string>();
+    const uniqueAdmins: Pick<PinUser, 'id' | 'name' | 'phone'>[] = [];
+    for (const a of ((data || []) as Array<{ id: string; name: string }>)) {
+      const key = String(a.name || '').toLowerCase().trim();
+      if (!seen.has(key)) {
+        seen.add(key);
+        uniqueAdmins.push({ id: a.id, name: a.name, phone: null });
+      }
+    }
+    return uniqueAdmins;
   }, []);
 
   // ── Legacy email/password methods ──────────────────────────────

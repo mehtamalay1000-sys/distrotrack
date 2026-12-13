@@ -159,16 +159,23 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
 
         // === ITEM TABLE BOUNDARY DETECTION ===
         if (!inItemTable) {
-          if (isProductTableHeader(line)) {
+          if (
+            isProductTableHeader(line) ||
+            /\bCS\s+Doz\s+EA\/IP\b/i.test(line) ||
+            /^0\s+HSN:\s*[\d.]+/i.test(line)
+          ) {
             inItemTable = true;
-            console.log(`[BILLS PARSER] Found item table header at page ${page.pageNumber}, line ${lineIdx + 1}: "${line}"`);
-            continue;
+            console.log(`[BILLS PARSER] Found item table start at page ${page.pageNumber}, line ${lineIdx + 1}: "${line}"`);
+            if (/^0\s+HSN/i.test(line)) continue;
+            if (isProductTableHeader(line) || /\bCS\s+Doz\s+EA\/IP\b/i.test(line)) continue;
           }
 
-          // Alternative: detect numbered item row (supports continuation pages where row index > 1)
+          // Alternative: detect numbered item row (supports continuation pages and free-scheme-first pages)
           const firstRowMatch = line.match(/^(\d{1,3})\s+(.+?)\s+\d+(?:\.\d{2})\s+/);
           if (firstRowMatch) {
-            const hasMultipleNumbers = (line.match(/\d+(?:\.\d{2})/g) || []).length >= 2;
+            const hasMultipleNumbers =
+              (line.match(/\d+(?:\.\d{2})/g) || []).length >= 2 ||
+              /^(\d{1,3})\s+(.+?)\s+0\.00\s+\d+(?:\s+\d+){2,}/.test(line);
             if (hasMultipleNumbers && !isNonProductLabel(line)) {
               inItemTable = true;
               console.log(`[BILLS PARSER] Inferred item table start at page ${page.pageNumber}, line ${lineIdx + 1}: "${line}"`);
@@ -204,24 +211,42 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
             continue;
           }
 
+          // Handle wrapped item descriptions where extractPDFText split description onto adjacent line
+          // e.g. line:     "12 288.00 2559.96 0 0 1 203.17 203.17 2.5 5.08 2.5 5.08 213.33 1"
+          //      nextLine: "ZZ 9+3 Char (M)"
+          let effectiveLine = line;
+          const headlessRowMatch = line.match(/^(\d{1,3})\s+(\d{1,4}\.\d{2}\s+\d{1,5}\.\d{2}\s+.+)$/);
+          if (headlessRowMatch && lineIdx + 1 < page.lines.length) {
+            const nextDesc = normalizeText(page.lines[lineIdx + 1]);
+            const nextIsRowOrHeader =
+              /^\d{1,3}\s+/.test(nextDesc) ||
+              /^0\s+HSN/i.test(nextDesc) ||
+              isTableEndMarker(nextDesc) ||
+              isNonProductLabel(nextDesc);
+            if (!nextIsRowOrHeader && nextDesc.length >= 3) {
+              effectiveLine = `${headlessRowMatch[1]} ${nextDesc} ${headlessRowMatch[2]}`;
+              lineIdx++;
+            }
+          }
+
           let itemParsed = false;
 
           // Pattern A: SrNo + MaterialCode + Description + numbers...
-          const patternA = line.match(/^(\d{1,3})\s+([A-Z0-9][A-Z0-9-]{4,11})\s+(.+)$/i);
+          const patternA = effectiveLine.match(/^(\d{1,3})\s+([A-Z0-9][A-Z0-9-]{4,11})\s+(.+)$/i);
 
           if (patternA && isValidSKU(patternA[2])) {
             const srNo = parseInt(patternA[1], 10);
             const sku = patternA[2].trim();
             const rest = patternA[3].trim();
 
-            const parsed = parseItemFields(rest, sku, srNo, line);
+            const parsed = parseItemFields(rest, sku, srNo, effectiveLine);
             if (parsed) {
               const duplicate = currentInvoice.items.find(
                 i => i.productName === parsed.productName && i.quantity === parsed.quantity && i.freeQuantity === parsed.freeQuantity
               );
               if (!duplicate) {
                 currentInvoice.items.push(parsed);
-                logParsedItem(parsed, line);
+                logParsedItem(parsed, effectiveLine);
               }
               itemParsed = true;
             }
@@ -229,7 +254,7 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
 
           // Pattern B: Paid Item (SrNo + Description + MRP (.XX) + RateDoz (.XX) + remainder...)
           if (!itemParsed) {
-            const patternB = line.match(/^(\d{1,3})\s+(.+?)\s+(\d{1,4}\.\d{2})\s+(\d{1,5}\.\d{2})\s+(.+)$/);
+            const patternB = effectiveLine.match(/^(\d{1,3})\s+(.+?)\s+(\d{1,4}\.\d{2})\s+(\d{1,5}\.\d{2})\s+(.+)$/);
 
             if (patternB) {
               const srNo = parseInt(patternB[1], 10);
@@ -367,6 +392,83 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
           }
         }
 
+            const prevLine = lineIdx > 0 ? normalizeText(page.lines[lineIdx - 1]) : '';
+            const totalsSource = /gross\/gst\s*totals/i.test(line)
+              ? line
+              : '';
+            if (totalsSource) {
+              const tNums = (
+                totalsSource.replace(/gross\/gst\s*totals\s*:?/i, '').match(/-?[\d,]+(?:\.\d+)?/g) ||
+                prevLine.match(/-?[\d,]+(?:\.\d+)?/g) ||
+                []
+              ).map((n) => parseNumber(n));
+              if (tNums.length >= 6) {
+                currentInvoice.grossAmount = tNums[0];
+                if (currentInvoice.schemeDiscount === undefined) currentInvoice.schemeDiscount = tNums[1];
+                currentInvoice.taxableAmount = tNums[2];
+                currentInvoice.cgstAmount = tNums[3];
+                currentInvoice.sgstAmount = tNums[4];
+                currentInvoice.taxAmount = Math.round((tNums[3] + tNums[4]) * 100) / 100;
+                currentInvoice.netInvoiceAmount = tNums[5];
+              } else if (tNums.length === 5) {
+                currentInvoice.grossAmount = tNums[0];
+                currentInvoice.taxableAmount = tNums[1];
+                currentInvoice.cgstAmount = tNums[2];
+                currentInvoice.sgstAmount = tNums[3];
+                currentInvoice.taxAmount = Math.round((tNums[2] + tNums[3]) * 100) / 100;
+                currentInvoice.netInvoiceAmount = tNums[4];
+              }
+            } else {
+              // Check for numeric summary row placed right above "Gross/GST Totals:"
+              const nextLine = lineIdx + 1 < page.lines.length ? normalizeText(page.lines[lineIdx + 1]) : '';
+              if (/^gross\/gst\s*totals/i.test(nextLine)) {
+                const tNums = (line.match(/-?[\d,]+(?:\.\d+)?/g) || []).map((n) => parseNumber(n));
+                if (tNums.length >= 6) {
+                  currentInvoice.grossAmount = tNums[0];
+                  if (currentInvoice.schemeDiscount === undefined) currentInvoice.schemeDiscount = tNums[1];
+                  currentInvoice.taxableAmount = tNums[2];
+                  currentInvoice.cgstAmount = tNums[3];
+                  currentInvoice.sgstAmount = tNums[4];
+                  currentInvoice.taxAmount = Math.round((tNums[3] + tNums[4]) * 100) / 100;
+                  currentInvoice.netInvoiceAmount = tNums[5];
+                } else if (tNums.length === 5) {
+                  currentInvoice.grossAmount = tNums[0];
+                  currentInvoice.taxableAmount = tNums[1];
+                  currentInvoice.cgstAmount = tNums[2];
+                  currentInvoice.sgstAmount = tNums[3];
+                  currentInvoice.taxAmount = Math.round((tNums[2] + tNums[3]) * 100) / 100;
+                  currentInvoice.netInvoiceAmount = tNums[4];
+                }
+              }
+            }
+
+            const schTotalMatch = line.match(/Total\s*Scheme\s*Discount\s*:?\s*(-?[\d,]+(?:\.\d{1,2})?-?)/i);
+            if (schTotalMatch) {
+              const raw = schTotalMatch[1];
+              const neg = raw.endsWith('-') || raw.startsWith('-');
+              const val = Math.abs(parseNumber(raw.replace(/-/g, '')));
+              currentInvoice.schemeDiscount = neg ? -val : val;
+            }
+
+            const netInvMatch = line.match(/Net\s*Invoice\s*Amount\s*:?\s*([\d,]+(?:\.\d{1,2})?)/i);
+            if (netInvMatch) {
+              const val = parseNumber(netInvMatch[1]);
+              if (val > 0) currentInvoice.netInvoiceAmount = val;
+            }
+
+            const roundOffMatch = line.match(/Round\s*Off\s*:?\s*(-?[\d,]+(?:\.\d{1,2})?-?)?/i);
+            if (roundOffMatch) {
+              let rawRo = roundOffMatch[1];
+              if (!rawRo && /^-?[\d,]+(?:\.\d{1,2})?-?$/.test(prevLine)) {
+                rawRo = prevLine;
+              }
+              if (rawRo) {
+                const neg = rawRo.endsWith('-') || rawRo.startsWith('-');
+                const val = Math.abs(parseNumber(rawRo.replace(/-/g, '')));
+                currentInvoice.roundOff = neg ? -val : val;
+              }
+            }
+
         // Priority 1: Net Payable / Net Amount Payable / Grand Total / Total Payable (e.g. "Net Payable : 9471.00" or "Net Payable: 9471")
         const payableMatch = line.match(/(?:Net\s*Payable|Net\s*Amount\s*Payable|Grand\s*Total|Total\s*Payable)\s*:?\s*([\d,]+(?:\.\d{1,2})?)/i);
         if (payableMatch) {
@@ -400,7 +502,7 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
   const dedupedInvoicesMap = new Map<string, ParsedInvoice>();
 
   for (const inv of invoices) {
-    const canonicalKey = normalizeCode(inv.invoiceNumber) || inv.invoiceNumber.trim().toUpperCase();
+    const canonicalKey = inv.invoiceNumber.trim().toUpperCase() || normalizeCode(inv.invoiceNumber);
     const existing = dedupedInvoicesMap.get(canonicalKey);
 
     if (!existing) {
@@ -420,6 +522,13 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
       if (existing.taxAmount === 0 && inv.taxAmount > 0) {
         existing.taxAmount = inv.taxAmount;
       }
+      if (existing.grossAmount === undefined && inv.grossAmount !== undefined) existing.grossAmount = inv.grossAmount;
+      if (existing.schemeDiscount === undefined && inv.schemeDiscount !== undefined) existing.schemeDiscount = inv.schemeDiscount;
+      if (existing.taxableAmount === undefined && inv.taxableAmount !== undefined) existing.taxableAmount = inv.taxableAmount;
+      if (existing.cgstAmount === undefined && inv.cgstAmount !== undefined) existing.cgstAmount = inv.cgstAmount;
+      if (existing.sgstAmount === undefined && inv.sgstAmount !== undefined) existing.sgstAmount = inv.sgstAmount;
+      if (existing.netInvoiceAmount === undefined && inv.netInvoiceAmount !== undefined) existing.netInvoiceAmount = inv.netInvoiceAmount;
+      if (existing.roundOff === undefined && inv.roundOff !== undefined) existing.roundOff = inv.roundOff;
 
       // Merge metadata if missing
       if ((!existing.partyName || existing.partyName === 'Unknown Customer') && inv.partyName && inv.partyName !== 'Unknown Customer') {
@@ -587,8 +696,12 @@ function logParsedItem(item: ParsedInvoiceItem, rawLine: string): void {
 }
 
 function finalizeInvoice(inv: ParsedInvoice): ParsedInvoice {
+  if (inv.taxAmount === 0 && inv.items.length > 0) {
+    const itemTaxSum = Math.round(inv.items.reduce((sum, i) => sum + (i.taxAmount || 0), 0) * 100) / 100;
+    if (itemTaxSum > 0) inv.taxAmount = itemTaxSum;
+  }
   if (inv.items.length > 0 && inv.netAmount === 0) {
-    inv.netAmount = inv.items.reduce((sum, i) => sum + i.amount, 0);
+    inv.netAmount = Math.round(inv.items.reduce((sum, i) => sum + i.amount, 0) * 100) / 100;
   }
   if (inv.totalAmount === 0) {
     inv.totalAmount = inv.netAmount;

@@ -162,6 +162,14 @@ export function ReportsPage() {
     }),
   });
 
+  const last12StartStr = new Date(currentYear, currentMonth - 11, 1).toISOString().split('T')[0];
+  const last12EndStr = new Date(currentYear, currentMonth + 1, 0).toISOString().split('T')[0];
+  const { data: routeProfitability12M } = useQuery({
+    queryKey: ['route-profitability', 'last-12-months', last12StartStr, last12EndStr],
+    queryFn: () => getRouteProfitability({ start_date: last12StartStr, end_date: last12EndStr }),
+    enabled: reportType === 'monthly',
+  });
+
   const { data: picklists = [], isLoading: plLoading, refetch: refetchPl } = useQuery({
     queryKey: ['picklists'],
     queryFn: getPicklists,
@@ -378,17 +386,23 @@ export function ReportsPage() {
       .filter((p) => p.payment_mode === 'cash')
       .reduce((sum, p) => sum + Number(p.amount || 0), 0);
 
-  const totalChequeCollected = (routeProfitability?.totals ? (Number(routeProfitability.totals.cheque_cleared || 0) + Number(routeProfitability.totals.cheque_pending || 0)) : null) ??
+  const totalChequeCollected = (routeProfitability?.totals
+    ? Number(routeProfitability.totals.cheque_cleared || 0)
+    : null) ??
     filteredPayments
-      .filter((p) => p.payment_mode === 'cheque')
+      .filter((p) => p.payment_mode === 'cheque' && p.status === 'cleared')
       .reduce((sum, p) => sum + Number(p.amount || 0), 0);
 
-  const totalUpiCollected = routeProfitability?.totals?.upi_collected ??
+  const totalUpiCollected = (routeProfitability?.totals
+    ? Number(routeProfitability.totals.verified_online_payments ?? routeProfitability.totals.upi_collected ?? 0)
+    : null) ??
     filteredPayments
-      .filter((p) => p.payment_mode === 'upi')
+      .filter((p) => p.payment_mode === 'upi' && p.verification_status === 'verified' && ['collected', 'cleared'].includes(p.status))
       .reduce((sum, p) => sum + Number(p.amount || 0), 0);
 
-  const totalActualCollections = totalCashCollected + totalChequeCollected + totalUpiCollected;
+  const totalActualCollections =
+    routeProfitability?.totals?.total_collected ??
+    (totalCashCollected + totalChequeCollected + totalUpiCollected);
 
   // Cumulative Outstanding Balance from parties
   const totalOutstandingBalance = parties.reduce((sum, p) => sum + Number(p.outstanding_amount || 0), 0);
@@ -464,11 +478,10 @@ export function ReportsPage() {
       };
     }
 
-    // P4 FIX: Use route profitability data for delivered commercial sales per month.
-    // Aggregate route profitability items (each is a picklist/trip) into monthly buckets.
-    // Falls back to 0 if routeProfitability isn't available (authoritative RPC preferred).
-    if (routeProfitability?.routes) {
-      for (const rp of routeProfitability.routes) {
+    // P4 FIX: Use route profitability data (12M query when available) for delivered commercial sales per month.
+    const monthlyRpRoutes = routeProfitability12M?.routes ?? routeProfitability?.routes;
+    if (monthlyRpRoutes) {
+      for (const rp of monthlyRpRoutes) {
         const dStr = rp.date;
         if (!dStr) continue;
         const d = new Date(dStr);
@@ -487,37 +500,34 @@ export function ReportsPage() {
         const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
         if (monthsMap[key]) {
           monthsMap[key].picklistsCount += 1;
-          // Sales remain 0 — do not use planned total_amount
         }
       });
     }
 
-    // P4 FIX: Separate UPI from Cheque in payment aggregation
+    // P4 FIX: Separate UPI from Cheque and exclude reversed/bounced/cancelled/rejected payments
     payments.forEach((p) => {
-      if (p.status === 'reversed' || p.status === 'bounced') return;
+      if (['reversed', 'bounced', 'cancelled', 'rejected'].includes(p.status)) return;
+      if (p.verification_status === 'rejected') return;
       const dStr = p.payment_date || p.created_at;
       if (!dStr) return;
       const d = new Date(dStr);
       const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
       if (monthsMap[key]) {
         const amt = Number(p.amount || 0);
-        if (p.payment_mode === 'cash') {
+        if (p.payment_mode === 'cash' && ['collected', 'cleared'].includes(p.status)) {
           monthsMap[key].cash += amt;
           monthsMap[key].collected += amt;
         } else if (p.payment_mode === 'upi') {
-          // P4 FIX: UPI is separate from cheque
           monthsMap[key].upi += amt;
-          monthsMap[key].collected += amt;
+          if (p.verification_status === 'verified' && ['collected', 'cleared'].includes(p.status)) {
+            monthsMap[key].collected += amt;
+          }
         } else if (p.payment_mode === 'cheque') {
-          // P4 FIX: Cheque split into cleared vs pending
           if (p.status === 'cleared') {
             monthsMap[key].chequeCl += amt;
+            monthsMap[key].collected += amt;
           } else {
             monthsMap[key].chequePe += amt;
-          }
-          // Only cleared cheques count as collected (matching RPC definition)
-          if (p.status === 'cleared') {
-            monthsMap[key].collected += amt;
           }
         } else if (p.payment_mode === 'credit') {
           monthsMap[key].credit += amt;
@@ -568,7 +578,7 @@ export function ReportsPage() {
     }
 
     return Object.values(monthsMap);
-  }, [routeProfitability, picklists, payments, expenses, sapSalesItems, salesSourceFilter, currentYear, currentMonth]);
+  }, [routeProfitability12M, routeProfitability, picklists, payments, expenses, sapSalesItems, salesSourceFilter, currentYear, currentMonth]);
 
   // WAC calculation map by canonical SKU from authoritative SAP Goods Receipts
   const wacMap = useMemo(() => {
@@ -1137,9 +1147,10 @@ export function ReportsPage() {
                 {routeProfitability?.routes?.map((item, idx) => {
                   const hasDiscrepancy = Math.abs(item.cash_discrepancy) > 0.01;
                   const itemCogs = Number(item.cogs ?? 0);
+                  const itemCogsIncomplete = item.cogs_status === 'incomplete' || (item.missing_cost_items_count ?? 0) > 0;
                   const itemGrossProfit = Number(item.gross_profit ?? (item.sales - itemCogs));
                   const itemNetProfit = Number(item.net_profit ?? (itemGrossProfit - item.approved_expenses));
-                  const itemMargin = item.sales > 0 ? ((itemNetProfit / item.sales) * 100).toFixed(1) : null;
+                  const itemMargin = !itemCogsIncomplete && item.sales > 0 ? ((itemNetProfit / item.sales) * 100).toFixed(1) : null;
                   return (
                     <tr key={item.picklist_id || idx} className="hover:bg-surface-50/70 dark:hover:bg-surface-700/50">
                       <td className="font-semibold text-surface-900 dark:text-white">
@@ -1159,16 +1170,16 @@ export function ReportsPage() {
                         {formatCurrency(itemCogs)}
                       </td>
                       <td className="text-right font-bold text-emerald-700 dark:text-emerald-400">
-                        {formatCurrency(itemGrossProfit)}
+                        {itemCogsIncomplete ? <span className="text-xs font-semibold text-amber-600 dark:text-amber-400">Unavailable</span> : formatCurrency(itemGrossProfit)}
                       </td>
                       <td className="text-right font-medium text-rose-600 dark:text-rose-400">
                         {formatCurrency(item.approved_expenses)}
                       </td>
-                      <td className={`text-right font-black ${itemNetProfit >= 0 ? 'text-indigo-700 dark:text-indigo-300' : 'text-rose-600 dark:text-rose-400'}`}>
-                        {formatCurrency(itemNetProfit)}
+                      <td className={`text-right font-black ${itemCogsIncomplete ? 'text-amber-600 dark:text-amber-400' : itemNetProfit >= 0 ? 'text-indigo-700 dark:text-indigo-300' : 'text-rose-600 dark:text-rose-400'}`}>
+                        {itemCogsIncomplete ? <span className="text-xs font-semibold">Unavailable</span> : formatCurrency(itemNetProfit)}
                       </td>
                       <td className="text-right font-medium text-surface-600 dark:text-surface-400">
-                        {itemMargin !== null ? `${itemMargin}%` : 'N/A'}
+                        {itemCogsIncomplete ? 'Unavailable' : itemMargin !== null ? `${itemMargin}%` : 'N/A'}
                       </td>
                       <td className="text-right font-medium text-emerald-700 dark:text-emerald-400">
                         {formatCurrency(item.cash_collected)}
@@ -1229,16 +1240,22 @@ export function ReportsPage() {
                       {formatCurrency(routeProfitability.totals.cogs ?? 0)}
                     </td>
                     <td className="text-right text-emerald-700 dark:text-emerald-400">
-                      {formatCurrency(routeProfitability.totals.gross_profit ?? (routeProfitability.totals.sales - (routeProfitability.totals.cogs ?? 0)))}
+                      {routeProfitability.routes.some(r => r.cogs_status === 'incomplete' || (r.missing_cost_items_count ?? 0) > 0)
+                        ? <span className="text-xs font-semibold text-amber-600 dark:text-amber-400">Unavailable</span>
+                        : formatCurrency(routeProfitability.totals.gross_profit ?? (routeProfitability.totals.sales - (routeProfitability.totals.cogs ?? 0)))}
                     </td>
                     <td className="text-right text-rose-600 dark:text-rose-400">
                       {formatCurrency(routeProfitability.totals.approved_expenses)}
                     </td>
                     <td className="text-right text-indigo-700 dark:text-indigo-300">
-                      {formatCurrency(routeProfitability.totals.net_profit ?? ((routeProfitability.totals.gross_profit ?? (routeProfitability.totals.sales - (routeProfitability.totals.cogs ?? 0))) - routeProfitability.totals.approved_expenses))}
+                      {routeProfitability.routes.some(r => r.cogs_status === 'incomplete' || (r.missing_cost_items_count ?? 0) > 0)
+                        ? <span className="text-xs font-semibold text-amber-600 dark:text-amber-400">Unavailable</span>
+                        : formatCurrency(routeProfitability.totals.net_profit ?? ((routeProfitability.totals.gross_profit ?? (routeProfitability.totals.sales - (routeProfitability.totals.cogs ?? 0))) - routeProfitability.totals.approved_expenses))}
                     </td>
                     <td className="text-right text-surface-600 dark:text-surface-400">
-                      {routeProfitability.totals.sales > 0
+                      {routeProfitability.routes.some(r => r.cogs_status === 'incomplete' || (r.missing_cost_items_count ?? 0) > 0)
+                        ? 'Unavailable'
+                        : routeProfitability.totals.sales > 0
                         ? `${(((routeProfitability.totals.net_profit ?? (routeProfitability.totals.sales - (routeProfitability.totals.cogs ?? 0) - routeProfitability.totals.approved_expenses)) / routeProfitability.totals.sales) * 100).toFixed(1)}%`
                         : 'N/A'}
                     </td>

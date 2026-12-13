@@ -6,12 +6,15 @@ export type PartyStatus = 'active' | 'inactive';
 export type ProductStatus = 'active' | 'inactive';
 
 export type PicklistStatus = 'draft' | 'confirmed' | 'assigned' | 'in_progress' | 'pending_reconciliation' | 'completed';
-export type InvoiceStatus = 'pending' | 'delivered' | 'paid' | 'partial';
+export type InvoiceStatus = 'pending' | 'delivered' | 'unpaid' | 'paid' | 'partial' | 'refused' | 'cancelled';
 export type DeliveryStatus = 'pending' | 'out_for_delivery' | 'delivered' | 'failed' | 'partial' | 'refused' | 'cancelled';
 export type PaymentMode = 'cash' | 'cheque' | 'credit' | 'upi';
-export type PaymentStatus = 'collected' | 'pending' | 'cleared' | 'bounced' | 'reversed';
+export type PaymentStatus = 'collected' | 'pending' | 'cleared' | 'bounced' | 'reversed' | 'cancelled' | 'rejected';
+export type PaymentVerificationStatus = 'not_required' | 'pending_verification' | 'verified' | 'rejected';
+export type PaymentCollectionScope = 'current_delivery' | 'prior_outstanding' | 'advance' | 'unspecified';
 
 export type PartyFinancialLedgerEntryType =
+  | 'opening_balance'
   | 'sale'
   | 'payment'
   | 'payment_reversal'
@@ -105,6 +108,7 @@ export interface RouteDeletePreview {
   assigned_worker_name?: string | null;
   assignments_count: number;
   picklists_count: number;
+  invoices_count?: number;
   deliveries_count: number;
   delivery_items_count: number;
   payments_count: number;
@@ -119,12 +123,52 @@ export interface RouteDeletePreview {
   block_reason?: string | null;
 }
 
+export interface PicklistDeletePreview {
+  picklist_id: string;
+  picklist_number: string;
+  route_id: string | null;
+  route_code: string;
+  route_name: string;
+  status: string;
+  financial_reconciliation_status?: string | null;
+  deliveries: number;
+  delivery_items: number;
+  invoices: number;
+  invoice_items: number;
+  picklist_items: number;
+  load_items: number;
+  payments: number;
+  financial_records: number;
+  allocations: number;
+  settled_deliveries: number;
+  expenses: number;
+  inventory_movements: number;
+  exceptions: number;
+  can_delete: boolean;
+  block_reason?: string | null;
+}
+
+export interface PicklistDeleteResult {
+  success: boolean;
+  picklist_id: string;
+  picklist_number: string;
+  route_id: string | null;
+  invoices_deleted: number;
+  invoice_items_deleted: number;
+  deliveries_deleted: number;
+  delivery_items_deleted: number;
+  picklist_items_deleted: number;
+  load_items_deleted: number;
+  message: string;
+}
+
 export interface RouteHardDeleteResult {
   success: boolean;
   route_id: string;
   route_code?: string;
   route_name?: string;
   picklists_deleted?: number;
+  invoices_deleted?: number;
   deliveries_deleted?: number;
   delivery_items_deleted?: number;
   payments_deleted?: number;
@@ -147,6 +191,7 @@ export interface Party {
   address: string | null;
   city: string | null;
   route_id: string | null;
+  opening_balance?: number;
   outstanding_amount: number;
   status: PartyStatus;
   created_at: string;
@@ -184,6 +229,7 @@ export interface Picklist {
   id: string;
   picklist_number: string;
   date: string;
+  billing_date?: string | null;
   route_id: string | null;
   worker_id: string | null;
   status: PicklistStatus;
@@ -259,8 +305,15 @@ export interface Invoice {
   route_code: string | null;
   sales_rep: string | null;
   date: string;
+  billing_date?: string | null;
   total_amount: number;
+  gross_amount?: number | null;
+  discount_amount?: number | null;
+  taxable_amount?: number | null;
   tax_amount: number;
+  cgst_amount?: number | null;
+  sgst_amount?: number | null;
+  round_off?: number | null;
   net_amount: number;
   status: InvoiceStatus;
   sap_raw_data: string | null;
@@ -303,6 +356,9 @@ export interface Delivery {
   /** Value of goods returned (partial delivery). Added in migration 002. */
   returned_amount: number;
   payment_mode: string | null;
+  is_explicit_credit?: boolean;
+  credit_marked_at?: string | null;
+  credit_marked_by?: string | null;
   notes: string | null;
   created_at: string;
   updated_at: string;
@@ -349,6 +405,7 @@ export interface DeliveryItem {
   damaged_free_qty: number;
   rate: number;
   amount: number;
+  ordered_amount?: number | null;
   unit_cost?: number | null;
   cogs?: number | null;
   mrp?: number | null;
@@ -418,6 +475,14 @@ export interface Payment {
   notes: string | null;
   payment_date: string;
   status: PaymentStatus;
+  recorded_by_user_id?: string | null;
+  recorded_by_role?: string | null;
+  verification_status?: PaymentVerificationStatus;
+  verified_at?: string | null;
+  verified_by?: string | null;
+  collection_scope?: PaymentCollectionScope;
+  collected_picklist_id?: string | null;
+  collected_route_id?: string | null;
   idempotency_key: string | null;
   reversed_at: string | null;
   reversed_by: string | null;
@@ -473,17 +538,31 @@ export interface PartyFinancialLedger {
 }
 
 export interface FinancialSummary {
-  // Supabase get_financial_summary RPC keys
+  // Supabase get_financial_summary RPC keys (Phase 1 separated metrics)
+  planned_invoice_value?: number;
+  delivered_sales?: number;
   total_revenue?: number;
   total_collected?: number;
   current_period_collected?: number;
+  prior_outstanding_recoveries?: number;
   prior_period_collected?: number;
+  explicit_credit?: number;
+  unclassified_pending_payments?: number;
   credit_sales_created?: number;
   cash_collected?: number;
+  worker_held_cash?: number;
+  admin_office_collections?: number;
+  online_payments_recorded?: number;
+  verified_online_payments?: number;
+  upi_pending_verification?: number;
+  rejected_online_payments?: number;
   upi_collected?: number;
+  cheques_received?: number;
+  cheques_cleared?: number;
   cheque_collected?: number;
   pending_cheques?: number;
   bounced_cheques?: number;
+  incomplete_ledger_parties_count?: number;
   total_credit?: number;
   total_expenses?: number;
   cash_expenses?: number;
@@ -585,13 +664,22 @@ export interface RouteProfitabilityItem {
   route_code: string | null;
   worker_id: string | null;
   worker_name: string | null;
+  planned_invoice_value?: number;
+  ordered_revenue?: number;
   sales: number;
+  delivered_revenue?: number;
   cash_collected: number;
+  online_payments_recorded?: number;
+  verified_online_payments?: number;
   upi_collected: number;
+  cheques_received?: number;
   cheque_cleared: number;
   cheque_pending: number;
   cheque_bounced: number;
+  explicit_credit?: number;
+  unclassified_pending_payments?: number;
   credit_sales: number;
+  prior_outstanding_recoveries?: number;
   total_collected: number;
   approved_expenses: number;
   cash_expenses: number;
@@ -609,17 +697,25 @@ export interface RouteProfitabilityItem {
   cogs_coverage_pct?: number;
   cogs_status?: 'complete' | 'incomplete';
   missing_cost_items_count?: number;
+  upi_pending_verification?: number;
   financial_status: string;
   reconciled_at: string | null;
 }
 
 export interface RouteProfitabilityTotals {
+  planned_invoice_value?: number;
   sales: number;
   cash_collected: number;
+  online_payments_recorded?: number;
+  verified_online_payments?: number;
   upi_collected: number;
+  cheques_received?: number;
   cheque_cleared: number;
   cheque_pending: number;
+  explicit_credit?: number;
+  unclassified_pending_payments?: number;
   credit_sales: number;
+  prior_outstanding_recoveries?: number;
   total_collected: number;
   approved_expenses: number;
   cash_expenses: number;

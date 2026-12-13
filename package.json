@@ -5,8 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:staging": "vite --mode staging",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "build:staging": "tsc && vite build --mode staging",
+    "preview": "vite preview",
+    "preview:staging": "vite preview --mode staging"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

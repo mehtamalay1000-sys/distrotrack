@@ -4,6 +4,7 @@ import { useTheme } from '@/shared/theme/ThemeProvider';
 import { Home, MapPin, Clock, User, LogOut, Sun, Moon, Receipt, CreditCard } from 'lucide-react';
 import { NotificationBell } from '@/shared/ui';
 import { useState } from 'react';
+import { useRealtimeSync } from '@/lib/useRealtimeSync';
 
 const tabs = [
   { to: '/w', label: 'Today', icon: Home, end: true },
@@ -19,6 +20,9 @@ export function WorkerLayout() {
   const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
   const [showMenu, setShowMenu] = useState(false);
+
+  // Activate Realtime & reconnect sync scoped to authenticated worker
+  useRealtimeSync('worker', profile?.worker_id || profile?.id || null);
 
   const handleSignOut = async () => {
     await signOut();

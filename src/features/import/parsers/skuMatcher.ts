@@ -84,7 +84,8 @@ export async function matchPicklistProducts(
       for (const invItem of inv.items || []) {
         if (!invItem.sku || String(invItem.sku).trim() === '') continue;
         const normSku = invItem.sku.trim().toUpperCase();
-        billsSkuQtyMap.set(normSku, (billsSkuQtyMap.get(normSku) || 0) + (Number(invItem.quantity) || 0));
+        const physicalItemQty = (Number(invItem.quantity) || 0) + (Number(invItem.freeQuantity) || 0);
+        billsSkuQtyMap.set(normSku, (billsSkuQtyMap.get(normSku) || 0) + physicalItemQty);
         const list = billsSkuRatesMap.get(normSku) || [];
         if (invItem.rate) list.push(invItem.rate);
         billsSkuRatesMap.set(normSku, list);

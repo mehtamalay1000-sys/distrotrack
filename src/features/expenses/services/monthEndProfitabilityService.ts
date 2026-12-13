@@ -8,7 +8,7 @@
  *   Route Profit = Route Sales - Delivered Goods COGS - Approved Route Expenses
  */
 
-import { supabase } from '@/lib/supabase';
+import { supabase, isMockMode } from '@/lib/supabase';
 import { mockStore } from '@/lib/mockStore';
 import type { MonthEndPurchaseMarginSummary } from '@/lib/database.types';
 
@@ -83,6 +83,8 @@ export async function getMonthEndPurchaseMargin(
     console.warn('[MONTH_END_MARGIN] RPC get_month_end_purchase_margin unavailable, using fallback:', err);
   }
 
-  // Authoritative fallback: aggregate through mockStore
-  return mockStore.getMonthEndPurchaseMargin(year, month);
+  if (isMockMode()) {
+    return mockStore.getMonthEndPurchaseMargin(year, month);
+  }
+  throw new Error('Failed to load month-end purchase margin from Supabase.');
 }

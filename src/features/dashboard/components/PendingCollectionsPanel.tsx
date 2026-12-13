@@ -17,6 +17,7 @@ import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { supabase } from '@/lib/supabase';
 import { QK } from '@/lib/queryKeys';
+import { markDeliveryCredit } from '@/features/payments/services/paymentService';
 import { formatCurrency } from '@/shared/utils/format';
 import { toast } from 'sonner';
 import {
@@ -39,6 +40,7 @@ export interface PendingCreditItem {
   party_id: string;
   party_name: string;
   party_code: string | null;
+  invoice_id?: string | null;
   invoice_number: string | null;
   invoice_amount: number | null;
   route_id: string | null;
@@ -128,16 +130,37 @@ function CollectModal({ item, onClose, onSuccess }: CollectModalProps) {
   const [chequeDate, setChequeDate] = useState('');
   const [chequeBank, setChequeBank] = useState('');
   const [notes, setNotes] = useState('');
+  const [formError, setFormError] = useState('');
   const [loading, setLoading] = useState(false);
 
   const collectionDate = new Date().toISOString().split('T')[0];
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    setFormError('');
     const amt = parseFloat(amount);
-    if (!amt || amt <= 0) { toast.error('Enter a valid amount'); return; }
+    if (!amt || amt <= 0) {
+      const msg = 'Enter a valid amount';
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
     if (amt > item.pending_amount + 0.01) {
-      toast.error(`Amount cannot exceed pending ₹${item.pending_amount.toFixed(2)}`);
+      const msg = `Amount cannot exceed pending ₹${item.pending_amount.toFixed(2)}`;
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (method === 'upi' && !reference.trim()) {
+      const msg = 'UPI Reference / UTR number is required for online/UPI payment.';
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (method === 'cheque' && !chequeNum.trim()) {
+      const msg = 'Cheque number is required for cheque payment.';
+      setFormError(msg);
+      toast.error(msg);
       return;
     }
 
@@ -148,23 +171,31 @@ function CollectModal({ item, onClose, onSuccess }: CollectModalProps) {
         p_party_id: item.party_id,
         p_amount: amt,
         p_payment_mode: method,
+        p_invoice_id: item.invoice_id || null,
         p_delivery_id: item.delivery_id,
         p_picklist_id: item.picklist_id || null,
         p_route_id: item.route_id || null,
         p_worker_id: item.worker_id || null,
-        p_reference_number: reference || null,
-        p_cheque_number: method === 'cheque' ? chequeNum : null,
-        p_cheque_date: method === 'cheque' ? chequeDate : null,
-        p_cheque_bank: method === 'cheque' ? chequeBank : null,
-        p_notes: notes || `Credit collection: ${item.party_name} — ${item.invoice_number || item.delivery_id}`,
+        p_reference_number: method === 'upi' ? reference.trim() : null,
+        p_cheque_number: method === 'cheque' ? chequeNum.trim() : null,
+        p_cheque_date: method === 'cheque' && chequeDate ? chequeDate : null,
+        p_cheque_bank: method === 'cheque' && chequeBank ? chequeBank.trim() : null,
+        p_notes: notes.trim() || `Credit collection: ${item.party_name} — ${item.invoice_number || item.delivery_id}`,
         p_payment_date: collectionDate,
         p_idempotency_key: idempotencyKey,
+        p_collection_scope: 'prior_outstanding',
       });
       if (error) throw error;
-      toast.success(`₹${amt.toFixed(2)} collected from ${item.party_name}`);
+      toast.success(
+        method === 'upi'
+          ? `₹${amt.toFixed(2)} UPI recorded (Pending Verification) for ${item.party_name}`
+          : `₹${amt.toFixed(2)} collected from ${item.party_name}`
+      );
       onSuccess();
     } catch (err: any) {
-      toast.error(err?.message || 'Collection failed');
+      const msg = err?.message || 'Collection failed';
+      setFormError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -259,9 +290,25 @@ function CollectModal({ item, onClose, onSuccess }: CollectModalProps) {
           {/* UPI Reference */}
           {method === 'upi' && (
             <div>
-              <label className="text-xs font-semibold text-slate-600 dark:text-slate-400 block mb-1.5">UPI Reference (optional)</label>
-              <input placeholder="UTR / Transaction ID" value={reference} onChange={e => setReference(e.target.value)}
-                className="w-full px-3 py-2.5 border border-slate-300 dark:border-slate-600 rounded-xl text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500" />
+              <label className="text-xs font-semibold text-slate-600 dark:text-slate-400 block mb-1.5">
+                UPI Reference / UTR Number *
+              </label>
+              <input
+                placeholder="Required: UTR / Transaction ID (e.g. 423512345678)"
+                value={reference}
+                onChange={e => { setReference(e.target.value); if (formError) setFormError(''); }}
+                className="w-full px-3 py-2.5 border border-slate-300 dark:border-slate-600 rounded-xl text-xs font-mono bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                required
+              />
+              <p className="text-[10px] text-amber-600 dark:text-amber-400 mt-1">
+                UPI payments enter Pending Verification until confirmed in Payments.
+              </p>
+            </div>
+          )}
+
+          {formError && (
+            <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300">
+              {formError}
             </div>
           )}
 
@@ -322,10 +369,27 @@ export function PendingCollectionsPanel({ compact = false, maxRows = 10 }: Pendi
     setSelectedItem(null);
     qc.invalidateQueries({ queryKey: QK.pendingCollections });
     qc.invalidateQueries({ queryKey: QK.payments });
+    qc.invalidateQueries({ queryKey: QK.parties });
     qc.invalidateQueries({ queryKey: QK.deliveries });
+    qc.invalidateQueries({ queryKey: QK.picklists });
+    qc.invalidateQueries({ queryKey: QK.routes });
     qc.invalidateQueries({ queryKey: QK.dashboardStats });
     qc.invalidateQueries({ queryKey: QK.masterKpisAny });
     qc.invalidateQueries({ queryKey: QK.masterOperations });
+    qc.invalidateQueries({ queryKey: ['worker-payments'] });
+    qc.invalidateQueries({ queryKey: ['worker-performance-metrics'] });
+    qc.invalidateQueries({ queryKey: QK.workerTodayRouteAny });
+    qc.invalidateQueries({ queryKey: ['worker-route-deliveries'] });
+  }
+
+  async function handleMarkCredit(item: PendingCreditItem) {
+    try {
+      await markDeliveryCredit(item.delivery_id, 'Marked explicit Credit/Udhari from Pending Collections');
+      toast.success(`Marked ₹${item.pending_amount.toFixed(2)} as explicit Credit/Udhari for ${item.party_name}`);
+      handleSuccess();
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to mark delivery as credit');
+    }
   }
 
   const filtered = items
@@ -447,14 +511,25 @@ export function PendingCollectionsPanel({ compact = false, maxRows = 10 }: Pendi
                   </div>
                 </div>
 
-                {/* Action */}
-                <button
-                  onClick={() => setSelectedItem(item)}
-                  className="flex-shrink-0 flex items-center gap-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-sm"
-                >
-                  <IndianRupee className="h-3 w-3" />
-                  Collect
-                </button>
+                {/* Actions */}
+                <div className="flex items-center gap-1.5 flex-shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleMarkCredit(item)}
+                    className="flex items-center gap-1 px-2.5 py-1.5 border border-amber-300 dark:border-amber-700 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-300 rounded-xl text-[11px] font-bold transition-colors cursor-pointer"
+                    title="Mark remaining unpaid balance as explicit Credit/Udhari"
+                  >
+                    Mark Credit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedItem(item)}
+                    className="flex items-center gap-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-sm"
+                  >
+                    <IndianRupee className="h-3 w-3" />
+                    Collect
+                  </button>
+                </div>
               </div>
             ))}
           </div>

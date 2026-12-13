@@ -1,6 +1,6 @@
 import { supabase, isMockMode } from '@/lib/supabase';
 import { mockStore, isPaymentLinkedToActiveRoute } from '@/lib/mockStore';
-import type { Payment, PaymentMode, FinancialSummary } from '@/lib/database.types';
+import type { Payment, PaymentMode, PaymentCollectionScope, FinancialSummary } from '@/lib/database.types';
 
 export interface RecordPaymentInput {
   party_id: string;
@@ -18,6 +18,7 @@ export interface RecordPaymentInput {
   notes?: string;
   payment_date?: string;
   idempotency_key?: string;
+  collection_scope?: PaymentCollectionScope;
 }
 
 export interface PendingCreditFilter {
@@ -192,11 +193,14 @@ export async function getPayments(): Promise<Payment[]> {
         worker:workers!payments_worker_id_fkey(*),
         delivery:deliveries(*, picklist:picklists(*, route:routes(*))),
         invoice:invoices(*),
-        picklist:picklists(*),
-        route:routes(*)
+        picklist:picklists!payments_picklist_id_fkey(*),
+        route:routes!payments_route_id_fkey(*)
       `)
       .order('created_at', { ascending: false });
 
+    if (error) {
+      console.error('[paymentService] getPayments query error:', error);
+    }
     if (!error && data) {
       recordedPayments = data as Payment[];
       fetchSucceeded = true;
@@ -254,12 +258,15 @@ export async function getWorkerPayments(workerId: string, workerName?: string): 
         worker:workers!payments_worker_id_fkey(*),
         delivery:deliveries(*, picklist:picklists(*, route:routes(*))),
         invoice:invoices(*),
-        picklist:picklists(*),
-        route:routes(*)
+        picklist:picklists!payments_picklist_id_fkey(*),
+        route:routes!payments_route_id_fkey(*)
       `)
       .in('worker_id', idList)
       .order('created_at', { ascending: false });
 
+    if (error) {
+      console.error('[paymentService] getWorkerPayments query error:', error);
+    }
     if (!error && data) {
       recordedPayments = data as Payment[];
       fetchSucceeded = true;
@@ -290,8 +297,14 @@ export async function recordPartyPayment(input: RecordPaymentInput): Promise<any
   if (!input.party_id) {
     throw new Error('Party ID is required to record a payment');
   }
+  if (input.payment_mode === 'credit') {
+    throw new Error('Credit/Udhari cannot be recorded as a collected payment.');
+  }
+  if (input.payment_mode === 'upi' && !input.reference_number?.trim()) {
+    throw new Error('UPI reference number / UTR is required for online/UPI payments.');
+  }
 
-  const { data, error } = await supabase.rpc('record_party_payment_with_ledger', {
+  const rpcPayload: Record<string, any> = {
     p_party_id: input.party_id,
     p_amount: input.amount,
     p_payment_mode: input.payment_mode,
@@ -300,14 +313,19 @@ export async function recordPartyPayment(input: RecordPaymentInput): Promise<any
     p_delivery_id: input.delivery_id || null,
     p_picklist_id: input.picklist_id || null,
     p_route_id: input.route_id || null,
-    p_reference_number: input.reference_number || null,
-    p_cheque_number: input.cheque_number || null,
+    p_reference_number: input.reference_number?.trim() || null,
+    p_cheque_number: input.cheque_number?.trim() || null,
     p_cheque_date: input.cheque_date || null,
-    p_cheque_bank: input.cheque_bank || null,
+    p_cheque_bank: input.cheque_bank?.trim() || null,
     p_notes: input.notes || null,
     p_payment_date: input.payment_date || new Date().toISOString().split('T')[0],
     p_idempotency_key: input.idempotency_key || `client_pay:${Date.now()}:${input.party_id}`,
-  });
+  };
+  if (input.collection_scope) {
+    rpcPayload.p_collection_scope = input.collection_scope;
+  }
+
+  const { data, error } = await supabase.rpc('record_party_payment_with_ledger', rpcPayload);
 
   if (error) {
     throw new Error(`Payment recording failed: ${error.message}`);
@@ -330,10 +348,60 @@ export async function recordPartyPayment(input: RecordPaymentInput): Promise<any
       cheque_bank: input.cheque_bank || null,
       notes: input.notes || null,
       payment_date: input.payment_date || new Date().toISOString().split('T')[0],
-      status: data?.status || (input.payment_mode === 'cheque' ? 'pending' : 'collected'),
+      status: data?.status || (input.payment_mode === 'cash' ? 'collected' : 'pending'),
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     });
+  }
+
+  return data;
+}
+
+/** Verify a pending UPI payment after bank confirmation (Admin/Master only). */
+export async function verifyUpiPayment(paymentId: string, notes?: string, actorId: string = 'Admin'): Promise<any> {
+  const { data, error } = await supabase.rpc('verify_upi_payment_with_ledger', {
+    p_payment_id: paymentId,
+    p_actor_id: actorId,
+    p_notes: notes || null,
+  });
+  if (error) {
+    throw new Error(`UPI verification failed: ${error.message}`);
+  }
+  return data;
+}
+
+/** Reject a UPI payment (Admin/Master only). Reverses ledger credit only if previously credited. */
+export async function rejectUpiPayment(paymentId: string, reason: string, actorId: string = 'Admin'): Promise<any> {
+  if (!reason || !reason.trim()) {
+    throw new Error('Rejection reason is required');
+  }
+  const { data, error } = await supabase.rpc('reject_upi_payment_with_ledger', {
+    p_payment_id: paymentId,
+    p_reason: reason.trim(),
+    p_actor_id: actorId,
+  });
+  if (error) {
+    throw new Error(`UPI rejection failed: ${error.message}`);
+  }
+  return data;
+}
+
+/**
+ * Explicitly mark remaining unpaid balance of a completed delivery as Credit/Udhari.
+ * Never creates a collected payment entry and never resets existing legitimate collections.
+ */
+export async function markDeliveryCredit(deliveryId: string, reason?: string, actorId?: string): Promise<any> {
+  if (!deliveryId) {
+    throw new Error('Delivery ID is required to mark as Credit/Udhari.');
+  }
+  const { data, error } = await supabase.rpc('mark_delivery_credit_with_ledger', {
+    p_delivery_id: deliveryId,
+    p_reason: reason?.trim() || null,
+    p_actor_id: actorId || null,
+  });
+
+  if (error) {
+    throw new Error(`Mark credit failed: ${error.message}`);
   }
 
   return data;
@@ -436,21 +504,32 @@ export async function updateChequeStatus(paymentId: string, status: 'cleared' | 
 }
 
 /**
- * Authoritatively delete a payment (Admin/Master only).
- * Recalibrates party_financial_ledger, delivery collected_amount, and customer outstanding balance.
+ * Admin-only controlled deletion for confirmed test or erroneous records with NO
+ * genuine financial effects (pending cheques, pending/rejected UPI, cancelled rows,
+ * or bogus credit entries on open routes).
+ * Requires explicit confirmation and mandatory correction reason.
+ * Genuine financial transactions must use reversePayment() (audited reversal).
  */
-export async function deletePayment(paymentId: string, reason: string = 'Deleted by admin'): Promise<any> {
+export async function deletePayment(
+  paymentId: string,
+  reason: string,
+  confirmed: boolean = false
+): Promise<any> {
+  if (!confirmed) {
+    throw new Error('Explicit confirmation is required to delete a payment record.');
+  }
+  if (!reason || !reason.trim()) {
+    throw new Error('Mandatory correction / deletion reason is required.');
+  }
   const { data, error } = await supabase.rpc('admin_delete_payment', {
     p_payment_id: paymentId,
-    p_reason: reason,
+    p_reason: reason.trim(),
+    p_confirm: true,
   });
 
   if (error) {
-    throw new Error(`Payment deletion failed: ${error.message}`);
+    throw new Error(`Controlled payment deletion failed: ${error.message}`);
   }
-
-  // Remove from mockStore for offline fallback
-  mockStore.deletePayment(paymentId);
 
   return data;
 }

@@ -24,8 +24,13 @@ export async function confirmImportToDatabase(
   assignedWorkerId?: string,
   deliveryDate?: string
 ): Promise<Picklist> {
-  // Use the explicitly provided delivery date, falling back to the picklist's parsed date
-  const effectiveDate = deliveryDate || picklist.date;
+  // Keep SAP Billing Date and explicitly selected Delivery Date strictly separate
+  const scheduledDeliveryDate = deliveryDate || picklist.date;
+  const sapBillingDate = picklist.date;
+  const partyCount =
+    new Set(matchResult.pairs.filter((p) => p.partyCode).map((p) => p.partyCode)).size ||
+    picklist.parties.length ||
+    0;
 
   // ── IDEMPOTENCY GUARD: Check if this picklist was already imported ──
   // This is the single most important duplicate-prevention check.
@@ -121,14 +126,16 @@ export async function confirmImportToDatabase(
       .from('picklists')
       .insert({
         picklist_number: picklist.picklistNumber,
-        date: effectiveDate,
+        date: scheduledDeliveryDate,
+        billing_date: sapBillingDate,
         route_id: routeId,
         worker_id: assignedWorkerId || null,
         status: 'confirmed',
         total_amount: picklist.totalAmount,
         total_items: picklist.totalItems,
+        total_parties: partyCount,
         notes: `Imported via SAP PDF. Matched ${matchResult.matchedCount} bills.`,
-        sap_raw_data: JSON.stringify({ picklistNumber: picklist.picklistNumber, routeCode: picklist.routeCode }),
+        sap_raw_data: JSON.stringify({ picklistNumber: picklist.picklistNumber, routeCode: picklist.routeCode, billingDate: sapBillingDate }),
       })
       .select()
       .single();
@@ -150,12 +157,14 @@ export async function confirmImportToDatabase(
       if (isMockMode()) {
         picklistRecord = mockStore.savePicklist({
           picklist_number: picklist.picklistNumber,
-          date: effectiveDate,
+          date: scheduledDeliveryDate,
+          billing_date: sapBillingDate,
           route_id: routeId,
           worker_id: assignedWorkerId || null,
           status: 'confirmed',
           total_amount: picklist.totalAmount,
           total_items: picklist.totalItems,
+          total_parties: partyCount,
           notes: `Imported via SAP PDF. Matched ${matchResult.matchedCount} bills.`,
         });
       } else {
@@ -171,12 +180,14 @@ export async function confirmImportToDatabase(
     if (isMockMode()) {
       picklistRecord = mockStore.savePicklist({
         picklist_number: picklist.picklistNumber,
-        date: effectiveDate,
+        date: scheduledDeliveryDate,
+        billing_date: sapBillingDate,
         route_id: routeId,
         worker_id: assignedWorkerId || null,
         status: 'confirmed',
         total_amount: picklist.totalAmount,
         total_items: picklist.totalItems,
+        total_parties: partyCount,
         notes: `Imported via SAP PDF. Matched ${matchResult.matchedCount} bills.`,
       });
     } else {
@@ -274,6 +285,7 @@ export async function confirmImportToDatabase(
                 mrp: item.mrp,
                 rate: item.rate,
                 quantity: item.quantity,
+                freeQuantity: item.freeQuantity || 0,
                 amount: item.amount,
               });
               if (validationError) {
@@ -313,9 +325,16 @@ export async function confirmImportToDatabase(
               party_id: party.id,
               route_code: pair.invoice.routeCode || picklist.routeCode,
               sales_rep: pair.invoice.salesRep || null,
-              date: effectiveDate,
-              total_amount: pair.invoice.totalAmount,
+              date: pair.invoice.date || sapBillingDate,
+              billing_date: pair.invoice.date || sapBillingDate,
+              gross_amount: pair.invoice.grossAmount ?? null,
+              discount_amount: pair.invoice.schemeDiscount ?? null,
+              taxable_amount: pair.invoice.taxableAmount ?? null,
               tax_amount: pair.invoice.taxAmount,
+              cgst_amount: pair.invoice.cgstAmount ?? null,
+              sgst_amount: pair.invoice.sgstAmount ?? null,
+              round_off: pair.invoice.roundOff ?? null,
+              total_amount: pair.invoice.totalAmount,
               net_amount: pair.invoice.netAmount,
               status: 'pending',
               sap_raw_data: pair.invoice.rawText,
@@ -335,6 +354,7 @@ export async function confirmImportToDatabase(
                 mrp: item.mrp,
                 rate: item.rate,
                 quantity: item.quantity,
+                freeQuantity: item.freeQuantity || 0,
                 amount: item.amount,
               });
               if (validationError) {
@@ -485,8 +505,8 @@ export async function confirmImportToDatabase(
           invoice_id: invoiceId,
           status: 'pending',
           sequence_order: seq,
-          total_amount: pair.picklistParty?.totalAmount || pair.invoice?.netAmount || 0,
-          delivery_date: effectiveDate,
+          total_amount: pair.invoice?.netAmount || pair.picklistParty?.totalAmount || 0,
+          delivery_date: scheduledDeliveryDate,
           notes: `Generated from SAP Picklist ${picklist.picklistNumber}`,
         }).select('id').single();
 
@@ -509,8 +529,8 @@ export async function confirmImportToDatabase(
         worker_id: assignedWorkerId || null,
         invoice_id: invoiceId,
         status: 'pending',
-        total_amount: pair.picklistParty?.totalAmount || pair.invoice?.netAmount || 0,
-        delivery_date: effectiveDate,
+        total_amount: pair.invoice?.netAmount || pair.picklistParty?.totalAmount || 0,
+        delivery_date: scheduledDeliveryDate,
         notes: `Generated from SAP Picklist ${picklist.picklistNumber}`,
       });
       targetDelId = deliveryId || mockDel.id;
@@ -558,6 +578,7 @@ export async function confirmImportToDatabase(
             free_quantity: item.freeQuantity || 0,
             rate: item.rate,
             amount: item.amount,
+            ordered_amount: item.amount,
           });
         } catch {
           // ignore
@@ -578,6 +599,7 @@ export async function confirmImportToDatabase(
             free_quantity: item.freeQuantity || 0,
             rate: item.rate,
             amount: item.amount,
+            ordered_amount: item.amount,
           });
         }
       }
@@ -588,7 +610,7 @@ export async function confirmImportToDatabase(
 
   // 4. Trigger Realtime Notifications for Admin and Worker
   try {
-    const formattedDate = new Date(effectiveDate + 'T00:00:00').toLocaleDateString('en-IN', {
+    const formattedDate = new Date(scheduledDeliveryDate + 'T00:00:00').toLocaleDateString('en-IN', {
       weekday: 'short',
       day: 'numeric',
       month: 'short',

@@ -3,7 +3,6 @@ import { mockStore } from '@/lib/mockStore';
 import type { Picklist, Delivery, PaymentMode, PicklistItem, RouteStockCheck, RouteReturnItemInput } from '@/lib/database.types';
 import { addNotification } from '@/features/notifications/services/notificationService';
 import { getLocalDateString } from '@/shared/utils/format';
-import { isCanonicalSkuFormat } from '@/features/products/services/skuResolutionService';
 
 // ── Query Functions ──────────────────────────────────────────────
 
@@ -651,16 +650,8 @@ export interface CompleteDeliveryInput {
 
 /** Complete a party delivery atomically using RPC complete_delivery_with_ledger */
 export async function completePartyDelivery(input: CompleteDeliveryInput): Promise<any> {
-  // Pre-validate canonical SKU identity before invoking server RPC
   const mockDeliveries = mockStore.getDeliveries();
   const targetDel = mockDeliveries.find((d) => d.id === input.deliveryId);
-  if (targetDel && targetDel.items) {
-    for (const item of targetDel.items) {
-      if (!item.sku || !isCanonicalSkuFormat(item.sku)) {
-        throw new Error(`Product identity unresolved for item '${item.product_name || item.sku}' — Admin review required.`);
-      }
-    }
-  }
 
   const { data, error } = await supabase.rpc('complete_delivery_with_ledger', {
     p_delivery_id: input.deliveryId,
@@ -929,10 +920,98 @@ export async function reconcileRouteFinances(
 
 // ── Salesman Performance & Metrics ────────────────────────────────
 
+export interface WorkerRouteHistoryItem {
+  picklist_id: string;
+  picklist_number: string;
+  date: string;
+  route_id: string | null;
+  route_name: string | null;
+  route_code: string | null;
+  status: string;
+  financial_reconciliation_status: string | null;
+  total_parties: number;
+  completed_parties: number;
+  planned_invoice_value: number;
+  sales: number;
+  delivered_revenue: number;
+  total_collected: number;
+  cash_collected: number;
+  worker_held_cash: number;
+  online_payments_recorded: number;
+  upi_pending_verification: number;
+  verified_online_payments: number;
+  cheques_received: number;
+  cheque_cleared: number;
+  cheque_pending: number;
+  explicit_credit: number;
+  unclassified_pending_payments: number;
+  credit_sales: number;
+  prior_outstanding_recoveries: number;
+  approved_expenses: number;
+  cash_expenses: number;
+  expected_cash: number;
+  actual_cash_returned: number;
+  cash_discrepancy: number;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export async function getWorkerRouteHistory(workerId: string, limit = 50): Promise<WorkerRouteHistoryItem[]> {
+  if (isMockMode()) {
+    const pls = mockStore.getPicklists().filter((p) => p.worker_id === workerId && p.status === 'completed');
+    return pls.map((p) => ({
+      picklist_id: p.id,
+      picklist_number: p.picklist_number,
+      date: p.date,
+      route_id: p.route_id,
+      route_name: p.route?.name || p.picklist_number,
+      route_code: p.route?.code || null,
+      status: p.status,
+      financial_reconciliation_status: (p as any).financial_reconciliation_status || null,
+      total_parties: p.total_parties || 0,
+      completed_parties: p.completed_parties || 0,
+      planned_invoice_value: Number(p.total_amount || 0),
+      sales: Number(p.total_amount || 0),
+      delivered_revenue: Number(p.total_amount || 0),
+      total_collected: Number(p.total_collected || 0),
+      cash_collected: Number(p.total_cash || 0),
+      worker_held_cash: Number(p.total_cash || 0),
+      online_payments_recorded: Number(p.total_upi || 0),
+      upi_pending_verification: 0,
+      verified_online_payments: Number(p.total_upi || 0),
+      cheques_received: Number(p.total_cheque || 0),
+      cheque_cleared: 0,
+      cheque_pending: Number(p.total_cheque || 0),
+      explicit_credit: Number(p.total_credit || 0),
+      unclassified_pending_payments: 0,
+      credit_sales: Number(p.total_credit || 0),
+      prior_outstanding_recoveries: 0,
+      approved_expenses: 0,
+      cash_expenses: 0,
+      expected_cash: Number(p.total_cash || 0),
+      actual_cash_returned: Number((p as any).net_cash_deposit || 0),
+      cash_discrepancy: 0,
+      started_at: p.started_at || null,
+      completed_at: p.completed_at || null,
+    }));
+  }
+
+  const { data, error } = await supabase.rpc('get_worker_route_history', {
+    p_worker_id: workerId || null,
+    p_limit: limit,
+  });
+
+  if (error) {
+    throw new Error(`Failed to fetch worker route history: ${error.message}`);
+  }
+
+  return Array.isArray((data as any)?.routes) ? ((data as any).routes as WorkerRouteHistoryItem[]) : [];
+}
+
 export interface WorkerPerformanceMetrics {
   totalSales: number;         // Sum of delivered_amount (actual commercial sales value)
-  totalCollected: number;     // Sum of collected_amount (cash/upi/cheque actually received)
-  totalPendingCredit: number; // totalSales - totalCollected (credit outstanding)
+  totalCollected: number;     // Sum of realized collections
+  totalPendingCredit: number; // Explicit credit + unclassified unpaid
   totalRoutes: number;
   monthlyTarget: number;
   achievedSales: number;      // = totalSales (sales drive target, not collections)
@@ -954,9 +1033,16 @@ export interface WorkerPerformanceMetrics {
     name: string;
     date: string;
     partiesCount: number;
+    completedParties: number;
+    plannedAmount: number;
     amount: number;       // Sales value (delivered_amount)
-    collected: number;    // Actually collected amount
-    pending: number;      // Pending credit for this route
+    collected: number;    // Actually realized collected amount
+    cashCollected: number;
+    onlineRecorded: number;
+    pendingVerification: number;
+    creditAmount: number;
+    unclassifiedPending: number;
+    pending: number;      // Total unpaid (explicit credit + unclassified)
     status: string;
   }[];
 }
@@ -991,103 +1077,53 @@ export async function getWorkerPerformanceMetrics(workerId: string, workerName?:
     monthlyTarget = 0;
   }
 
-  // Fallback to local store if Supabase worker table did not yield target
-  if (monthlyTarget === 0) {
+  // Fallback to local store ONLY in mock mode
+  if (isMockMode() && monthlyTarget === 0) {
     const mockW = mockStore.getWorkers().find(w => w.id === workerId || (workerName && w.name.toLowerCase().includes(workerName.toLowerCase())));
     if (mockW && mockW.monthly_target) {
       monthlyTarget = Number(mockW.monthly_target);
     }
   }
 
-  // ── 2. Fetch this worker's real picklists ────────────────────────
+  // ── 2. Fetch authoritative worker route history from RPC ─────────
   let routesList: WorkerPerformanceMetrics['routesList'] = [];
   let totalRoutes = 0;
-  let totalSales = 0;        // Authoritative: delivered_amount (commercial sales value)
-  let totalCollected = 0;    // Authoritative: collected_amount (cash/upi/cheque received)
+  let totalSales = 0;
+  let totalCollected = 0;
+  let totalPendingCredit = 0;
 
   try {
-    const { data: picklists } = await supabase
-      .from('picklists')
-      .select('id, picklist_number, date, total_parties, total_amount, total_collected, status, route:routes(name)')
-      .in('worker_id', workerIds)
-      .order('created_at', { ascending: false });
+    const histRows = await getWorkerRouteHistory(workerId, 50);
+    totalRoutes = histRows.filter(
+      r => r.status === 'completed' || ['reconciled', 'discrepancy', 'closed'].includes(r.financial_reconciliation_status || '')
+    ).length;
 
-    if (picklists && picklists.length > 0) {
-      const picklistIds = picklists.map(p => p.id);
-      const completed = picklists.filter(p => p.status === 'completed' || p.status === 'confirmed');
-      totalRoutes = completed.length;
+    routesList = histRows.map(r => ({
+      id: r.picklist_id,
+      name: r.route_name || `Route ${r.picklist_number}`,
+      date: r.date || '',
+      partiesCount: Number(r.total_parties || 0),
+      completedParties: Number(r.completed_parties || 0),
+      plannedAmount: Number(r.planned_invoice_value || 0),
+      amount: Number(r.sales || 0),
+      collected: Number(r.total_collected || 0),
+      cashCollected: Number(r.cash_collected || 0),
+      onlineRecorded: Number(r.online_payments_recorded || 0),
+      pendingVerification: Number(r.upi_pending_verification || 0) + Number(r.cheque_pending || 0),
+      creditAmount: Number(r.explicit_credit || 0),
+      unclassifiedPending: Number(r.unclassified_pending_payments || 0),
+      pending: Number(r.explicit_credit || 0) + Number(r.unclassified_pending_payments || 0),
+      status: r.status,
+    }));
 
-      // ── AUTHORITATIVE SALES: Query delivery rows for delivered_amount ──
-      // IMPORTANT: Sales = delivered_amount, NOT total_collected.
-      // Credit sales have delivered_amount > 0 but collected_amount < delivered_amount.
-      // total_collected on picklist only reflects cash/upi/cheque received.
-      try {
-        const { data: deliveries } = await supabase
-          .from('deliveries')
-          .select('id, picklist_id, delivered_amount, collected_amount, status')
-          .in('picklist_id', picklistIds)
-          .in('status', ['delivered', 'partial']);
-
-        if (deliveries && deliveries.length > 0) {
-          totalSales = deliveries.reduce((s, d) => s + Number(d.delivered_amount ?? 0), 0);
-          totalCollected = deliveries.reduce((s, d) => s + Number(d.collected_amount ?? 0), 0);
-
-          // Build per-picklist sales/collected map for routesList
-          const picklistSalesMap: Record<string, { sales: number; collected: number }> = {};
-          for (const d of deliveries) {
-            if (!picklistSalesMap[d.picklist_id]) picklistSalesMap[d.picklist_id] = { sales: 0, collected: 0 };
-            picklistSalesMap[d.picklist_id].sales += Number(d.delivered_amount ?? 0);
-            picklistSalesMap[d.picklist_id].collected += Number(d.collected_amount ?? 0);
-          }
-
-          routesList = picklists.map(p => {
-            const pm = picklistSalesMap[p.id] ?? { sales: 0, collected: 0 };
-            // For in-progress/pending routes, fall back to total_amount (scheduled value)
-            const routeSales = pm.sales > 0 ? pm.sales : Number(p.total_amount ?? 0);
-            const routeCollected = pm.collected > 0 ? pm.collected : Number(p.total_collected ?? 0);
-            return {
-              id: p.id,
-              name: (p.route as any)?.name || `Route ${p.picklist_number}`,
-              date: p.date || '',
-              partiesCount: p.total_parties || 0,
-              amount: routeSales,
-              collected: routeCollected,
-              pending: Math.max(0, routeSales - routeCollected),
-              status: p.status,
-            };
-          });
-        } else {
-          // No deliveries yet (route not started) — show scheduled amounts
-          routesList = picklists.map(p => ({
-            id: p.id,
-            name: (p.route as any)?.name || `Route ${p.picklist_number}`,
-            date: p.date || '',
-            partiesCount: p.total_parties || 0,
-            amount: Number(p.total_amount ?? 0),
-            collected: Number(p.total_collected ?? 0),
-            pending: 0,
-            status: p.status,
-          }));
-        }
-      } catch {
-        // Delivery query failed — fall back to picklist totals (better than using total_collected as sales)
-        routesList = picklists.map(p => ({
-          id: p.id,
-          name: (p.route as any)?.name || `Route ${p.picklist_number}`,
-          date: p.date || '',
-          partiesCount: p.total_parties || 0,
-          amount: Number(p.total_amount ?? 0),
-          collected: Number(p.total_collected ?? 0),
-          pending: Math.max(0, Number(p.total_amount ?? 0) - Number(p.total_collected ?? 0)),
-          status: p.status,
-        }));
-        // For fallback: use total_amount as sales approximation (better than total_collected)
-        totalSales = completed.reduce((sum, p) => sum + Number(p.total_amount ?? 0), 0);
-        totalCollected = completed.reduce((sum, p) => sum + Number(p.total_collected ?? 0), 0);
-      }
-    }
-  } catch {
-    // Supabase error — stay at zero
+    totalSales = histRows.reduce((s, r) => s + Number(r.sales || 0), 0);
+    totalCollected = histRows.reduce((s, r) => s + Number(r.total_collected || 0), 0);
+    totalPendingCredit = histRows.reduce(
+      (s, r) => s + Number(r.explicit_credit || 0) + Number(r.unclassified_pending_payments || 0),
+      0
+    );
+  } catch (err) {
+    console.warn('[WorkerMetrics] getWorkerRouteHistory failed:', err);
   }
 
   // ── 3. Fetch product performance from delivery_items ────────────
@@ -1141,7 +1177,7 @@ export async function getWorkerPerformanceMetrics(workerId: string, workerName?:
     ? { name: allProductsList[0].name, unitsSold: allProductsList[0].unitsSold, revenue: allProductsList[0].revenue }
     : null;
 
-  const totalPendingCredit = Math.max(0, totalSales - totalCollected);
+  // totalPendingCredit computed above from explicit_credit + unclassified_pending_payments
   // achievedSales = totalSales (sales drive target progress, not collections)
   // A credit sale is a VALID SALE and must count toward target achievement.
   const achievedSales = totalSales;
