@@ -237,3 +237,38 @@ export async function mutatePendingDeliveryItemAdmin(params: {
   if (error) throw new Error(error.message);
   return data as { new_total_amount: number };
 }
+
+export interface DeliveryResetPreview {
+  delivery_id: string;
+  party_name: string;
+  invoice_number: string | null;
+  picklist_number: string | null;
+  delivery_status: string;
+  delivered_amount: number;
+  collected_amount: number;
+  active_payments_count: number;
+  active_payments_amount: number;
+  inventory_movements_count: number;
+  sale_ledger_amount: number;
+  can_reset: boolean;
+  block_reason: string | null;
+}
+
+export async function getDeliveryResetPreview(deliveryId: string): Promise<DeliveryResetPreview> {
+  const { data, error } = await (supabase.rpc as any)('admin_get_delivery_reset_preview', {
+    p_delivery_id: deliveryId,
+  });
+  if (error) throw new Error(error.message);
+  return data as DeliveryResetPreview;
+}
+
+export async function resetPartyDeliveryAdmin(deliveryId: string, reason: string): Promise<any> {
+  if (!reason.trim()) throw new Error('Correction reason is required.');
+  const { data, error } = await (supabase.rpc as any)('admin_reset_party_delivery', {
+    p_delivery_id: deliveryId,
+    p_reason: reason.trim(),
+    p_confirm: true,
+  });
+  if (error) throw new Error(error.message);
+  return data;
+}

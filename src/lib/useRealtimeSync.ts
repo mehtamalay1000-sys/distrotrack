@@ -41,7 +41,7 @@ export function useRealtimeSync(role: SyncRole, workerId?: string | null) {
     const workerScopeKeys: ReadonlyArray<readonly unknown[]> = workerId
       ? [
           QK.workerTodayRoute(workerId),
-          QK.workerRouteDeliveries(workerId),
+          QK.workerRouteDeliveriesAny,
           QK.workerPayments(workerId),
           QK.workerExpenses(workerId),
           QK.workerMetrics(workerId),

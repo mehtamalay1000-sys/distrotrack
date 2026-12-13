@@ -2,9 +2,9 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Search, CheckCircle2, Truck, DollarSign, Trash2, Clock } from 'lucide-react';
-import { PageHeader, Button, Select, StatusBadge, EmptyState, LoadingState, ErrorState } from '@/shared/ui';
-import { getDeliveries, updateDeliveryStatus, assignDeliveryWorker, deleteDelivery } from '../services/deliveryService';
+import { Search, CheckCircle2, Truck, DollarSign, Trash2, Clock, RotateCcw, AlertCircle } from 'lucide-react';
+import { PageHeader, Button, Input, Modal, Select, StatusBadge, EmptyState, LoadingState, ErrorState } from '@/shared/ui';
+import { getDeliveries, updateDeliveryStatus, assignDeliveryWorker, deleteDelivery, getDeliveryResetPreview, resetPartyDeliveryAdmin } from '../services/deliveryService';
 import { markDeliveryCredit } from '@/features/payments/services/paymentService';
 import { getWorkers } from '@/features/workers/services/workerService';
 import { formatCurrency, formatDate } from '@/shared/utils/format';
@@ -18,9 +18,30 @@ export function DeliveriesPage() {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [completingDelivery, setCompletingDelivery] = useState<Delivery | null>(null);
+  const [resettingDelivery, setResettingDelivery] = useState<Delivery | null>(null);
+  const [resetReason, setResetReason] = useState('');
 
   const { data: deliveries = [], isLoading, error } = useQuery({ queryKey: QK.deliveries, queryFn: getDeliveries });
   const { data: workers = [] } = useQuery({ queryKey: QK.workers, queryFn: getWorkers });
+
+  const { data: resetPreview, isLoading: resetPreviewLoading } = useQuery({
+    queryKey: ['delivery-reset-preview', resettingDelivery?.id],
+    queryFn: () => (resettingDelivery ? getDeliveryResetPreview(resettingDelivery.id) : null),
+    enabled: !!resettingDelivery,
+  });
+
+  const resetMut = useMutation({
+    mutationFn: ({ id, reason }: { id: string; reason: string }) => resetPartyDeliveryAdmin(id, reason),
+    onSuccess: (res: any) => {
+      invalidateDeliveryRelated();
+      qc.invalidateQueries({ queryKey: ['worker-payments'] });
+      qc.invalidateQueries({ queryKey: ['worker-route-deliveries'] });
+      toast.success(res?.message || 'Party delivery reset to pending.');
+      setResettingDelivery(null);
+      setResetReason('');
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
 
   const invalidateDeliveryRelated = () => {
     qc.invalidateQueries({ queryKey: QK.deliveries });
@@ -299,6 +320,19 @@ export function DeliveriesPage() {
                             {remainingBalance > 0 ? 'Collect Payment' : 'Payments'}
                           </Button>
                         )}
+                        {!canComplete && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            icon={<RotateCcw className="h-3.5 w-3.5 text-rose-600" />}
+                            onClick={() => {
+                              setResetReason('');
+                              setResettingDelivery(d);
+                            }}
+                          >
+                            Reset Delivery
+                          </Button>
+                        )}
                         {canComplete && (
                           <button
                             onClick={() => {
@@ -326,6 +360,87 @@ export function DeliveriesPage() {
           onClose={() => setCompletingDelivery(null)}
         />
       )}
+
+      {/* Reset Party Delivery Modal */}
+      <Modal
+        open={!!resettingDelivery}
+        onClose={() => {
+          setResettingDelivery(null);
+          setResetReason('');
+        }}
+        title="Reset Party Delivery"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setResettingDelivery(null);
+                setResetReason('');
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              loading={resetMut.isPending}
+              disabled={
+                resetPreviewLoading ||
+                !resetPreview?.can_reset ||
+                resetReason.trim().length < 3
+              }
+              onClick={() =>
+                resettingDelivery &&
+                resetMut.mutate({ id: resettingDelivery.id, reason: resetReason.trim() })
+              }
+            >
+              Confirm Reset Delivery
+            </Button>
+          </>
+        }
+      >
+        {resettingDelivery && (
+          <div className="space-y-3 text-xs">
+            <div className="p-3 rounded-lg bg-surface-50 dark:bg-surface-900 border border-surface-200 dark:border-surface-700 space-y-1">
+              <div className="font-bold text-surface-900 dark:text-white">
+                {resetPreview?.party_name || resettingDelivery.party?.name}
+              </div>
+              <div className="text-surface-500 font-mono">
+                Invoice: {resetPreview?.invoice_number || resettingDelivery.invoice?.invoice_number || '—'} • Picklist: {resetPreview?.picklist_number || '—'}
+              </div>
+            </div>
+
+            {resetPreviewLoading ? (
+              <p className="text-surface-500">Loading affected records...</p>
+            ) : (
+              <>
+                {!resetPreview?.can_reset && resetPreview?.block_reason && (
+                  <div className="p-3 rounded-lg bg-danger-50 dark:bg-danger-950/30 border border-danger-200 dark:border-danger-800 text-danger-700 dark:text-danger-300 flex items-start gap-2 font-medium">
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{resetPreview.block_reason}</span>
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-2 text-[11px] bg-surface-50 dark:bg-surface-900 p-2.5 rounded-lg border border-surface-200 dark:border-surface-700">
+                  <div>Payments to reverse: <strong>{resetPreview?.active_payments_count ?? 0}</strong> ({formatCurrency(resetPreview?.active_payments_amount ?? 0)})</div>
+                  <div>Stock movements: <strong>{resetPreview?.inventory_movements_count ?? 0}</strong></div>
+                  <div>Sale ledger offset: <strong>{formatCurrency(resetPreview?.sale_ledger_amount ?? 0)}</strong></div>
+                  <div>SAP Invoice: <strong>Preserved</strong></div>
+                </div>
+              </>
+            )}
+
+            <div className="space-y-1">
+              <label className="block font-semibold text-surface-800 dark:text-surface-200">
+                Correction reason <span className="text-danger-600">*</span>
+              </label>
+              <Input
+                value={resetReason}
+                onChange={(e) => setResetReason(e.target.value)}
+                placeholder="e.g. Wrong quantities or payment recorded for this party"
+              />
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

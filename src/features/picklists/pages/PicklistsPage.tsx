@@ -2,9 +2,9 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { ClipboardList, Search, FileUp, Eye, Trash2, CheckCircle2, AlertCircle } from 'lucide-react';
+import { ClipboardList, Search, FileUp, Eye, Trash2, CheckCircle2, AlertCircle, RotateCcw, DollarSign } from 'lucide-react';
 import { PageHeader, Button, Input, Modal, StatusBadge, EmptyState, LoadingState, ErrorState, Select } from '@/shared/ui';
-import { getPicklists, getPicklistDeletePreview, deletePicklistSessionAdmin, updatePicklistStatus, assignPicklistWorker } from '../services/picklistService';
+import { getPicklists, getPicklistDeletePreview, deletePicklistSessionAdmin, getPicklistResetPreview, resetRoutePaymentsAdmin, resetEntireRouteAdmin, updatePicklistStatus, assignPicklistWorker } from '../services/picklistService';
 import { getWorkers } from '@/features/workers/services/workerService';
 import { formatCurrency, formatDate } from '@/shared/utils/format';
 import { QK } from '@/lib/queryKeys';
@@ -18,6 +18,11 @@ export function PicklistsPage() {
   const [deletingPicklist, setDeletingPicklist] = useState<Picklist | null>(null);
   const [deleteReason, setDeleteReason] = useState('');
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [resettingSession, setResettingSession] = useState<{
+    picklist: Picklist;
+    mode: 'payments_only' | 'entire_route';
+  } | null>(null);
+  const [resetReason, setResetReason] = useState('');
 
   const { data: picklists = [], isLoading, error } = useQuery({
     queryKey: ['picklists'],
@@ -30,6 +35,39 @@ export function PicklistsPage() {
     queryKey: ['picklist-delete-preview', deletingPicklist?.id],
     queryFn: () => (deletingPicklist ? getPicklistDeletePreview(deletingPicklist.id) : null),
     enabled: !!deletingPicklist,
+  });
+
+  const { data: resetPreview, isLoading: resetPreviewLoading } = useQuery({
+    queryKey: ['picklist-reset-preview', resettingSession?.picklist.id, resettingSession?.mode],
+    queryFn: () =>
+      resettingSession
+        ? getPicklistResetPreview(resettingSession.picklist.id, resettingSession.mode)
+        : null,
+    enabled: !!resettingSession,
+  });
+
+  const resetMut = useMutation({
+    mutationFn: ({ id, mode, reason }: { id: string; mode: 'payments_only' | 'entire_route'; reason: string }) =>
+      mode === 'payments_only' ? resetRoutePaymentsAdmin(id, reason) : resetEntireRouteAdmin(id, reason),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: QK.picklists });
+      qc.invalidateQueries({ queryKey: QK.deliveries });
+      qc.invalidateQueries({ queryKey: QK.payments });
+      qc.invalidateQueries({ queryKey: QK.routes });
+      qc.invalidateQueries({ queryKey: QK.parties });
+      qc.invalidateQueries({ queryKey: QK.routeProfitability });
+      qc.invalidateQueries({ queryKey: QK.dashboardStats });
+      qc.invalidateQueries({ queryKey: QK.workerTodayRouteAny });
+      qc.invalidateQueries({ queryKey: ['worker-route-deliveries'] });
+      qc.invalidateQueries({ queryKey: ['worker-payments'] });
+      qc.invalidateQueries({ queryKey: QK.workerHistoryAny });
+      qc.invalidateQueries({ queryKey: QK.masterOperations });
+      qc.invalidateQueries({ queryKey: QK.masterAllWorkers });
+      toast.success(res?.message || 'Route reset completed');
+      setResettingSession(null);
+      setResetReason('');
+    },
+    onError: (e: Error) => toast.error(e.message),
   });
 
   const deleteMut = useMutation({
@@ -197,6 +235,26 @@ export function PicklistsPage() {
                       )}
                       <button
                         onClick={() => {
+                          setResetReason('');
+                          setResettingSession({ picklist: pl, mode: 'payments_only' });
+                        }}
+                        className="p-1 rounded hover:bg-amber-50 dark:hover:bg-amber-950/40 text-surface-400 hover:text-amber-600 dark:hover:text-amber-400"
+                        title="Reset Route Payments Only"
+                      >
+                        <DollarSign className="h-4 w-4" />
+                      </button>
+                      <button
+                        onClick={() => {
+                          setResetReason('');
+                          setResettingSession({ picklist: pl, mode: 'entire_route' });
+                        }}
+                        className="p-1 rounded hover:bg-rose-50 dark:hover:bg-rose-950/40 text-surface-400 hover:text-rose-600 dark:hover:text-rose-400"
+                        title="Reset Entire Route (Reopen Session)"
+                      >
+                        <RotateCcw className="h-4 w-4" />
+                      </button>
+                      <button
+                        onClick={() => {
                           setDeletingPicklist(pl);
                           setDeleteReason('');
                           setDeleteConfirmText('');
@@ -337,6 +395,100 @@ export function PicklistsPage() {
                   placeholder="DELETE SESSION"
                 />
               </div>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Reset Route Payments / Entire Route Modal */}
+      <Modal
+        open={!!resettingSession}
+        onClose={() => {
+          setResettingSession(null);
+          setResetReason('');
+        }}
+        title={
+          resettingSession?.mode === 'payments_only'
+            ? 'Reset Route Payments Only'
+            : 'Reset Entire Route Session'
+        }
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setResettingSession(null);
+                setResetReason('');
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              loading={resetMut.isPending}
+              disabled={
+                resetPreviewLoading ||
+                !resetPreview?.can_reset ||
+                resetReason.trim().length < 3
+              }
+              onClick={() =>
+                resettingSession &&
+                resetMut.mutate({
+                  id: resettingSession.picklist.id,
+                  mode: resettingSession.mode,
+                  reason: resetReason.trim(),
+                })
+              }
+            >
+              {resettingSession?.mode === 'payments_only'
+                ? 'Confirm Reset Payments'
+                : 'Confirm Reset Entire Route'}
+            </Button>
+          </>
+        }
+      >
+        {resettingSession && (
+          <div className="space-y-3 text-xs">
+            <div className="p-3 rounded-lg bg-surface-50 dark:bg-surface-900 border border-surface-200 dark:border-surface-700 space-y-1">
+              <div className="font-bold text-surface-900 dark:text-white">
+                Picklist #{resettingSession.picklist.picklist_number}
+                {resetPreview?.route_name ? ` — ${resetPreview.route_name}` : ''}
+              </div>
+              <div className="text-surface-500">
+                {resettingSession.mode === 'payments_only'
+                  ? 'Reverses eligible payments and restores unpaid balances while preserving delivery completion and inventory.'
+                  : 'Reverses payments, sale debits, and session inventory movements, restoring all deliveries to pending while preserving the imported SAP picklist, invoices, and worker.'}
+              </div>
+            </div>
+
+            {resetPreviewLoading ? (
+              <p className="text-surface-500">Loading affected records...</p>
+            ) : (
+              <>
+                {!resetPreview?.can_reset && resetPreview?.block_reason && (
+                  <div className="p-3 rounded-lg bg-danger-50 dark:bg-danger-950/30 border border-danger-200 dark:border-danger-800 text-danger-700 dark:text-danger-300 flex items-start gap-2 font-medium">
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{resetPreview.block_reason}</span>
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-2 text-[11px] bg-surface-50 dark:bg-surface-900 p-2.5 rounded-lg border border-surface-200 dark:border-surface-700">
+                  <div>Deliveries: <strong>{resetPreview?.deliveries_count ?? 0}</strong> ({resetPreview?.completed_deliveries_count ?? 0} done)</div>
+                  <div>Active payments: <strong>{resetPreview?.active_payments_count ?? 0}</strong> ({formatCurrency(resetPreview?.active_payments_amount ?? 0)})</div>
+                  <div>Credit deliveries: <strong>{resetPreview?.credit_deliveries_count ?? 0}</strong></div>
+                  <div>Inventory movements: <strong>{resetPreview?.inventory_movements_count ?? 0}</strong></div>
+                </div>
+              </>
+            )}
+
+            <div className="space-y-1">
+              <label className="block font-semibold text-surface-800 dark:text-surface-200">
+                Correction reason <span className="text-danger-600">*</span>
+              </label>
+              <Input
+                value={resetReason}
+                onChange={(e) => setResetReason(e.target.value)}
+                placeholder="e.g. Reopening route to correct delivery/payment entries"
+              />
             </div>
           </div>
         )}

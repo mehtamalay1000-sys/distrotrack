@@ -205,3 +205,53 @@ export async function getRouteStockExceptions(picklistId: string) {
   if (error) return [];
   return data || [];
 }
+
+export interface PicklistResetPreview {
+  picklist_id: string;
+  picklist_number: string;
+  route_name: string | null;
+  picklist_status: string;
+  mode: 'payments_only' | 'entire_route';
+  deliveries_count: number;
+  completed_deliveries_count: number;
+  credit_deliveries_count: number;
+  active_payments_count: number;
+  active_payments_amount: number;
+  inventory_movements_count: number;
+  can_reset: boolean;
+  block_reason: string | null;
+}
+
+export async function getPicklistResetPreview(
+  picklistId: string,
+  mode: 'payments_only' | 'entire_route'
+): Promise<PicklistResetPreview> {
+  const { data, error } = await (supabase.rpc as any)('admin_get_picklist_reset_preview', {
+    p_picklist_id: picklistId,
+    p_mode: mode,
+  });
+  if (error) throw new Error(error.message);
+  return data as PicklistResetPreview;
+}
+
+export async function resetRoutePaymentsAdmin(picklistId: string, reason: string): Promise<any> {
+  if (!reason.trim()) throw new Error('Correction reason is required.');
+  const { data, error } = await (supabase.rpc as any)('admin_reset_route_payments', {
+    p_picklist_id: picklistId,
+    p_reason: reason.trim(),
+    p_confirm: true,
+  });
+  if (error) throw new Error(error.message);
+  return data;
+}
+
+export async function resetEntireRouteAdmin(picklistId: string, reason: string): Promise<any> {
+  if (!reason.trim()) throw new Error('Correction reason is required.');
+  const { data, error } = await (supabase.rpc as any)('admin_reset_entire_route', {
+    p_picklist_id: picklistId,
+    p_reason: reason.trim(),
+    p_confirm: true,
+  });
+  if (error) throw new Error(error.message);
+  return data;
+}
