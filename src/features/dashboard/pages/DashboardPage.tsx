@@ -89,11 +89,35 @@ export function DashboardPage() {
           value={formatCurrency(stats.todayCollections)}
           icon={<DollarSign className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />}
         />
-        <StatCard
-          label="Current Outstanding Udhari"
-          value={formatCurrency(stats.totalOutstanding)}
-          icon={<IndianRupee className="h-5 w-5 text-amber-600 dark:text-amber-400" />}
-        />
+        <div className="bg-white dark:bg-surface-850 dark:bg-surface-800 border border-surface-200 dark:border-surface-700/80 rounded-xl p-4 shadow-xs">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-medium text-surface-500 dark:text-surface-400 uppercase tracking-wide">
+              Current Outstanding Udhari
+            </span>
+            <div className="text-surface-400 dark:text-surface-400">
+              <IndianRupee className="h-5 w-5 text-amber-600 dark:text-amber-400" />
+            </div>
+          </div>
+          <div className="text-2xl font-semibold text-surface-900 dark:text-surface-50">
+            {formatCurrency(
+              stats.incompleteLedgerPartiesCount > 0
+                ? stats.currentMonthCreditSales
+                : stats.totalOutstanding
+            )}
+          </div>
+          <div className="mt-1.5 text-[11px] text-amber-700/90 dark:text-amber-400 font-medium space-y-0.5">
+            <div>
+              {stats.incompleteLedgerPartiesCount > 0
+                ? `Unpaid credit (legacy ledgers incomplete: ${stats.incompleteLedgerPartiesCount} parties)`
+                : 'Authoritative open receivables (≥ ₹0)'}
+            </div>
+            {(stats.pendingUpiAmount > 0 || stats.pendingChequesAmount > 0) && (
+              <div className="text-amber-800 dark:text-amber-300 font-semibold">
+                Pending UPI: {formatCurrency(stats.pendingUpiAmount)} • Pending Chq: {formatCurrency(stats.pendingChequesAmount)}
+              </div>
+            )}
+          </div>
+        </div>
         <StatCard
           label="Today's Approved Expenses"
           value={formatCurrency(stats.totalExpensesToday)}
