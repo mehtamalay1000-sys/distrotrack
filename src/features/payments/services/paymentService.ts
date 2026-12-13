@@ -574,3 +574,60 @@ export async function getFinancialSummary(filters?: {
     total_outstanding: 0,
   };
 }
+
+/**
+ * Worker-only undo for an eligible own payment before route completion.
+ * Reverses/cancels payment and restores delivery, invoice, and party outstanding.
+ */
+export async function workerUndoPayment(paymentId: string, reason: string = 'Worker undo payment'): Promise<any> {
+  if (!paymentId) throw new Error('Payment ID is required.');
+  const { data, error } = await supabase.rpc('worker_undo_payment_with_ledger', {
+    p_payment_id: paymentId,
+    p_reason: reason.trim() || 'Worker undo payment',
+  });
+  if (error) {
+    throw new Error(`Undo payment failed: ${error.message}`);
+  }
+  return data;
+}
+
+/**
+ * Worker-only atomic edit for an eligible own payment before route completion.
+ * Reverses the old entry and records the corrected amount/mode in one transaction.
+ */
+export async function workerEditPayment(input: {
+  paymentId: string;
+  amount: number;
+  payment_mode: 'cash' | 'cheque' | 'upi';
+  reference_number?: string;
+  cheque_number?: string;
+  cheque_date?: string;
+  cheque_bank?: string;
+  notes?: string;
+  reason?: string;
+}): Promise<any> {
+  if (!input.paymentId) throw new Error('Payment ID is required.');
+  if (!input.amount || input.amount <= 0) throw new Error('Corrected amount must be greater than zero.');
+  if (input.payment_mode === 'upi' && !input.reference_number?.trim()) {
+    throw new Error('UPI Reference / UTR number is required for online/UPI payments.');
+  }
+  if (input.payment_mode === 'cheque' && !input.cheque_number?.trim()) {
+    throw new Error('Cheque number is required for cheque payments.');
+  }
+
+  const { data, error } = await supabase.rpc('worker_edit_payment_with_ledger', {
+    p_payment_id: input.paymentId,
+    p_new_amount: input.amount,
+    p_new_payment_mode: input.payment_mode,
+    p_new_reference_number: input.payment_mode === 'upi' ? input.reference_number?.trim() || null : null,
+    p_new_cheque_number: input.payment_mode === 'cheque' ? input.cheque_number?.trim() || null : null,
+    p_new_cheque_date: input.payment_mode === 'cheque' ? input.cheque_date || null : null,
+    p_new_cheque_bank: input.payment_mode === 'cheque' ? input.cheque_bank?.trim() || null : null,
+    p_new_notes: input.notes?.trim() || null,
+    p_reason: input.reason?.trim() || 'Worker edited payment',
+  });
+  if (error) {
+    throw new Error(`Edit payment failed: ${error.message}`);
+  }
+  return data;
+}

@@ -6,8 +6,9 @@ import { toast } from 'sonner';
 import {
   Plus, CreditCard, DollarSign, Search, Filter, CheckCircle2,
   Clock, ArrowUpRight, ArrowDownRight, Loader2, X, Wifi, Check, Bell,
+  Pencil, RotateCcw,
 } from 'lucide-react';
-import { getWorkerPayments, createPayment } from '@/features/payments/services/paymentService';
+import { getWorkerPayments, createPayment, workerUndoPayment, workerEditPayment } from '@/features/payments/services/paymentService';
 import { addNotification } from '@/features/notifications/services/notificationService';
 import { getParties } from '@/features/parties/services/partyService';
 import { getRoutes } from '@/features/routes/services/routeService';
@@ -28,6 +29,9 @@ export function WorkerPaymentsPage() {
   const [showUpiQR, setShowUpiQR] = useState(false);
   const [upiPartyName, setUpiPartyName] = useState('');
   const [formError, setFormError] = useState('');
+  const [editingPayment, setEditingPayment] = useState<Payment | null>(null);
+  const [undoingPayment, setUndoingPayment] = useState<Payment | null>(null);
+  const [undoReason, setUndoReason] = useState('');
 
   const [form, setForm] = useState({
     party_id: '',
@@ -61,8 +65,38 @@ export function WorkerPaymentsPage() {
     return payments.some((p) => getPaymentRouteId(p) === r.id);
   });
 
+  function invalidatePaymentQueries() {
+    qc.invalidateQueries({ queryKey: ['worker-payments'] });
+    qc.invalidateQueries({ queryKey: ['worker-performance-metrics'] });
+    qc.invalidateQueries({ queryKey: ['worker-route-deliveries'] });
+    qc.invalidateQueries({ queryKey: QK.workerTodayRouteAny });
+    qc.invalidateQueries({ queryKey: QK.payments });
+    qc.invalidateQueries({ queryKey: QK.deliveries });
+    qc.invalidateQueries({ queryKey: QK.parties });
+    qc.invalidateQueries({ queryKey: QK.routes });
+    qc.invalidateQueries({ queryKey: QK.picklists });
+    qc.invalidateQueries({ queryKey: ['route-profitability'] });
+    qc.invalidateQueries({ queryKey: QK.pendingCollections });
+    qc.invalidateQueries({ queryKey: QK.dashboardStats });
+    qc.invalidateQueries({ queryKey: QK.masterKpisAny });
+    qc.invalidateQueries({ queryKey: QK.masterOperations });
+  }
+
   const createMut = useMutation({
     mutationFn: async (data: typeof form) => {
+      if (editingPayment) {
+        return await workerEditPayment({
+          paymentId: editingPayment.id,
+          amount: data.amount,
+          payment_mode: data.payment_mode as 'cash' | 'cheque' | 'upi',
+          reference_number: data.reference_number,
+          cheque_number: data.cheque_number,
+          cheque_date: data.cheque_date,
+          cheque_bank: data.cheque_bank,
+          notes: data.notes,
+          reason: 'Worker corrected payment details',
+        });
+      }
       return await createPayment({
         ...data,
         reference_number: data.payment_mode === 'upi' ? data.reference_number.trim() : undefined,
@@ -72,19 +106,11 @@ export function WorkerPaymentsPage() {
       });
     },
     onSuccess: (_, vars) => {
-      qc.invalidateQueries({ queryKey: ['worker-payments'] });
-      qc.invalidateQueries({ queryKey: ['worker-performance-metrics'] });
-      qc.invalidateQueries({ queryKey: ['worker-route-deliveries'] });
-      qc.invalidateQueries({ queryKey: QK.workerTodayRouteAny });
-      qc.invalidateQueries({ queryKey: QK.payments });
-      qc.invalidateQueries({ queryKey: QK.deliveries });
-      qc.invalidateQueries({ queryKey: QK.parties });
-      qc.invalidateQueries({ queryKey: QK.pendingCollections });
-      qc.invalidateQueries({ queryKey: QK.dashboardStats });
-      qc.invalidateQueries({ queryKey: QK.masterKpisAny });
-      qc.invalidateQueries({ queryKey: QK.masterOperations });
+      invalidatePaymentQueries();
       toast.success(
-        vars.payment_mode === 'upi'
+        editingPayment
+          ? 'Payment updated and balances reconciled'
+          : vars.payment_mode === 'upi'
           ? 'Online/UPI payment recorded (Pending Admin Verification)'
           : 'Payment collection recorded'
       );
@@ -96,7 +122,22 @@ export function WorkerPaymentsPage() {
     },
   });
 
+  const undoMut = useMutation({
+    mutationFn: (args: { paymentId: string; reason: string }) =>
+      workerUndoPayment(args.paymentId, args.reason),
+    onSuccess: () => {
+      invalidatePaymentQueries();
+      toast.success('Payment undone and outstanding balance restored');
+      setUndoingPayment(null);
+      setUndoReason('');
+    },
+    onError: (e: Error) => {
+      toast.error(e.message);
+    },
+  });
+
   function openCreate() {
+    setEditingPayment(null);
     setFormError('');
     setForm({
       party_id: '',
@@ -112,7 +153,25 @@ export function WorkerPaymentsPage() {
     setModalOpen(true);
   }
 
+  function openEdit(p: Payment) {
+    setEditingPayment(p);
+    setFormError('');
+    setForm({
+      party_id: p.party_id,
+      delivery_id: p.delivery_id || '',
+      amount: Number(p.amount || 0),
+      payment_mode: (p.payment_mode === 'cheque' || p.payment_mode === 'upi' ? p.payment_mode : 'cash') as PaymentMode,
+      reference_number: p.reference_number || '',
+      cheque_number: p.cheque_number || '',
+      cheque_date: p.cheque_date || '',
+      cheque_bank: p.cheque_bank || '',
+      notes: p.notes || '',
+    });
+    setModalOpen(true);
+  }
+
   function closeModal() {
+    setEditingPayment(null);
     setFormError('');
     setModalOpen(false);
   }
@@ -426,6 +485,19 @@ export function WorkerPaymentsPage() {
               (p.delivery?.picklist?.route as any)?.name ||
               p.party?.route?.name ||
               'Assigned Route';
+            const picklistStatus = p.picklist?.status || (p.delivery as any)?.picklist?.status;
+            const picklistRecon = p.picklist?.financial_reconciliation_status || (p.delivery as any)?.picklist?.financial_reconciliation_status;
+            const isRouteClosed =
+              picklistStatus === 'completed' ||
+              picklistStatus === 'pending_reconciliation' ||
+              picklistRecon === 'reconciled' ||
+              picklistRecon === 'closed';
+            const isSettledProtection =
+              (p.payment_mode === 'upi' && p.verification_status === 'verified') ||
+              (p.payment_mode === 'cheque' && p.status === 'cleared');
+            const isInactive = ['reversed', 'cancelled', 'rejected', 'bounced'].includes(p.status);
+            const isAdminOffice = p.recorded_by_role && ['owner', 'admin', 'master'].includes(p.recorded_by_role);
+            const canWorkerModify = !isCreditRow && !isInactive && !isSettledProtection && !isRouteClosed && !isAdminOffice;
 
             return (
               <div
@@ -518,6 +590,27 @@ export function WorkerPaymentsPage() {
                       </button>
                     </div>
                   )}
+                  {canWorkerModify && (
+                    <div className="flex items-center gap-1 mt-0.5">
+                      <button
+                        onClick={() => openEdit(p)}
+                        className="px-2 py-0.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer hover:bg-blue-100"
+                        title="Edit amount or payment mode"
+                      >
+                        <Pencil className="h-2.5 w-2.5" /> Edit
+                      </button>
+                      <button
+                        onClick={() => {
+                          setUndoReason('');
+                          setUndoingPayment(p);
+                        }}
+                        className="px-2 py-0.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer hover:bg-rose-100"
+                        title="Undo this payment (use for wrong-party entry too)"
+                      >
+                        <RotateCcw className="h-2.5 w-2.5" /> Undo
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             );
@@ -535,8 +628,14 @@ export function WorkerPaymentsPage() {
                   <CreditCard className="h-4 w-4" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-surface-900 dark:text-white">Record Payment</h3>
-                  <p className="text-xs text-surface-500 dark:text-surface-400">Record cash, cheque, or online/UPI from party</p>
+                  <h3 className="text-sm font-bold text-surface-900 dark:text-white">
+                    {editingPayment ? 'Edit Payment' : 'Record Payment'}
+                  </h3>
+                  <p className="text-xs text-surface-500 dark:text-surface-400">
+                    {editingPayment
+                      ? 'Correct amount or payment mode. For wrong party, use Undo instead.'
+                      : 'Record cash, cheque, or online/UPI from party'}
+                  </p>
                 </div>
               </div>
               <button
@@ -553,8 +652,9 @@ export function WorkerPaymentsPage() {
                 <select
                   value={form.party_id}
                   onChange={(e) => setForm({ ...form, party_id: e.target.value })}
+                  disabled={!!editingPayment}
                   required
-                  className="w-full h-10 px-3 text-xs border border-surface-300 dark:border-surface-600 rounded-xl bg-white dark:bg-surface-900 text-surface-900 dark:text-surface-100 font-semibold"
+                  className="w-full h-10 px-3 text-xs border border-surface-300 dark:border-surface-600 rounded-xl bg-white dark:bg-surface-900 text-surface-900 dark:text-surface-100 font-semibold disabled:opacity-60"
                 >
                   <option value="">Select customer</option>
                   {parties.map((p) => (
@@ -685,10 +785,67 @@ export function WorkerPaymentsPage() {
                   className="flex-1 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center justify-center gap-1.5"
                 >
                   {createMut.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  Save Payment
+                  {editingPayment ? 'Save Changes' : 'Save Payment'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ── Undo Payment Confirmation Modal ───────────────────────────── */}
+      {undoingPayment && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-t-3xl sm:rounded-2xl max-w-sm w-full shadow-2xl overflow-hidden p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400">
+                <RotateCcw className="h-4 w-4" />
+                <h3 className="text-sm font-bold">Undo Payment?</h3>
+              </div>
+              <button
+                onClick={() => setUndoingPayment(null)}
+                className="p-1 rounded-lg text-surface-400 hover:bg-surface-100 dark:hover:bg-surface-700 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-surface-600 dark:text-surface-300">
+              Undo <strong>{formatCurrency(undoingPayment.amount)}</strong> ({undoingPayment.payment_mode.toUpperCase()}) for{' '}
+              <strong>{undoingPayment.party?.name || 'Customer'}</strong>? The party&apos;s unpaid balance will be restored so you can collect from the correct party if needed.
+            </p>
+            <div className="space-y-1">
+              <label className="text-[11px] font-bold text-surface-700 dark:text-surface-300">Reason (optional)</label>
+              <input
+                type="text"
+                value={undoReason}
+                onChange={(e) => setUndoReason(e.target.value)}
+                placeholder="e.g. Recorded against wrong party / wrong amount"
+                className="w-full h-9 px-3 text-xs border border-surface-300 dark:border-surface-600 rounded-xl bg-white dark:bg-surface-900 text-surface-900 dark:text-surface-100"
+              />
+            </div>
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setUndoingPayment(null)}
+                className="flex-1 py-2 rounded-xl border border-surface-300 dark:border-surface-600 text-xs font-bold text-surface-700 dark:text-surface-300 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={undoMut.isPending}
+                onClick={() =>
+                  undoMut.mutate({
+                    paymentId: undoingPayment.id,
+                    reason: undoReason.trim() || 'Worker undo payment',
+                  })
+                }
+                className="flex-1 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {undoMut.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Confirm Undo
+              </button>
+            </div>
           </div>
         </div>
       )}
