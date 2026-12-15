@@ -604,7 +604,7 @@ export function PaymentsPage() {
         </div>
 
         {/* Filters & Search */}
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full lg:w-auto">
           {pendingCashCount > 0 && (
             <Button
               size="sm"
@@ -632,7 +632,7 @@ export function PaymentsPage() {
           )}
 
           {/* Search */}
-          <div className="relative max-w-xs w-full">
+          <div className="relative w-full sm:max-w-xs">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-surface-400" />
             <input
               type="text"
@@ -658,8 +658,243 @@ export function PaymentsPage() {
           action={!search ? <Button size="sm" onClick={openCreate}>Record Payment</Button> : undefined}
         />
       ) : (
-        <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-2xl overflow-hidden shadow-xs">
-          <table className="dt-table">
+        <>
+          {/* Mobile Cards */}
+          <div className="md:hidden space-y-3">
+            {finalFiltered.map((p) => {
+              const isPaid = isRealizedPayment(p);
+              const party = p.party || parties.find((x) => x.id === p.party_id || x.code === p.party_id);
+              const directRoute = p.route || (p.route_id ? routes.find((r) => r.id === p.route_id) : null);
+              const deliveryRoute = (p.delivery as any)?.picklist?.route || (p.delivery?.picklist?.route_id ? routes.find((r) => r.id === p.delivery?.picklist?.route_id) : null);
+              const matchedRoute = directRoute || deliveryRoute;
+              const routeName = matchedRoute?.name || '—';
+
+              const isReversed = p.status === 'reversed' || p.status === 'cancelled' || p.status === 'rejected';
+              const isChequePending = p.payment_mode === 'cheque' && p.status === 'pending';
+              const isCashPending = isCashPendingApproval(p);
+              const isUpiPending = isUpiPendingVerif(p);
+              const isGenuineSettled = isPaid || p.status === 'bounced' || p.status === 'reversed';
+
+              const statusLabel = p.is_pending_credit
+                ? (p.delivery?.is_explicit_credit ? 'Explicit Credit' : 'Unpaid Balance')
+                : isCashPending
+                ? 'Pending Approval'
+                : isUpiPending
+                ? 'Pending Verification'
+                : p.payment_mode === 'upi' && p.verification_status === 'verified'
+                ? 'Verified Online'
+                : p.status === 'rejected' || p.verification_status === 'rejected'
+                ? 'Rejected'
+                : isChequePending
+                ? 'Pending Cheque'
+                : p.status;
+
+              return (
+                <div
+                  key={p.id}
+                  className={`bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-2xl p-3.5 space-y-2.5 shadow-2xs ${
+                    isReversed ? 'opacity-65 bg-surface-50/60 dark:bg-surface-900/30' : ''
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className={`font-bold text-sm break-words ${isReversed ? 'line-through text-surface-500' : 'text-surface-900 dark:text-surface-100'}`}>
+                        {party ? party.name : 'Unknown Customer'}
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap text-[11px] text-surface-500 mt-0.5">
+                        {party?.code && <span className="font-mono">{party.code}</span>}
+                        <span>• {formatDate(p.payment_date)}</span>
+                      </div>
+                    </div>
+                    <div className="text-right flex-shrink-0">
+                      <div
+                        className={`font-black text-base tabular-nums ${
+                          isReversed
+                            ? 'line-through text-surface-400'
+                            : isPaid
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {formatCurrency(p.amount)}
+                      </div>
+                      <div className="text-[9px] font-bold text-surface-400 uppercase">
+                        {isReversed ? statusLabel : isPaid ? 'Settled' : isUpiPending ? 'Pending Verif' : isChequePending ? 'Pending Cheque' : 'Receivable'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <StatusBadge status={p.payment_mode} />
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${
+                        isPaid
+                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                          : isUpiPending || isChequePending || p.status === 'pending'
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                          : p.status === 'bounced' || p.status === 'rejected'
+                          ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
+                          : 'bg-surface-200 text-surface-700 dark:bg-surface-700 dark:text-surface-300'
+                      }`}
+                    >
+                      {statusLabel}
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-lg bg-surface-100 dark:bg-surface-700 text-surface-700 dark:text-surface-300">
+                      <MapPin className="h-3 w-3 text-surface-400" />
+                      {routeName}
+                    </span>
+                    {p.worker && (
+                      <span className="text-[11px] text-surface-500">• {p.worker.name}</span>
+                    )}
+                  </div>
+
+                  {(p.payment_mode === 'upi' || p.payment_mode === 'cheque' || p.notes) && (
+                    <div className="text-xs text-surface-600 dark:text-surface-400 break-words">
+                      {p.payment_mode === 'upi' && (
+                        <span className="font-mono font-medium text-blue-600 dark:text-blue-400">
+                          {p.reference_number ? `UPI Ref: ${p.reference_number}` : p.notes}
+                        </span>
+                      )}
+                      {p.payment_mode === 'cheque' && (
+                        <span className="font-semibold text-purple-600 dark:text-purple-400">
+                          #{p.cheque_number} ({p.cheque_bank || 'Bank'}){p.cheque_date ? ` • ${formatDate(p.cheque_date)}` : ''}
+                        </span>
+                      )}
+                      {p.payment_mode !== 'upi' && p.payment_mode !== 'cheque' && p.notes}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-surface-100 dark:border-surface-700">
+                    {(p.payment_mode === 'credit' || p.is_pending_credit) && p.status === 'pending' && (
+                      <>
+                        <button
+                          onClick={() => {
+                            setFormError('');
+                            setForm({
+                              party_id: p.party_id,
+                              delivery_id: p.delivery_id || '',
+                              amount: p.amount,
+                              payment_mode: 'cash',
+                              reference_number: '',
+                              cheque_number: '',
+                              cheque_date: '',
+                              cheque_bank: '',
+                              notes: `Credit collected for ${p.party?.name || 'Customer'}`,
+                              worker_id: p.worker_id || '',
+                            });
+                            setModalOpen(true);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Check className="h-3.5 w-3.5" /> Collect
+                        </button>
+                        {p.delivery_id && !p.delivery?.is_explicit_credit && (
+                          <button
+                            onClick={() =>
+                              markCreditMut.mutate({
+                                deliveryId: p.delivery_id!,
+                                reason: 'Marked explicit Credit/Udhari from Admin Payments',
+                              })
+                            }
+                            disabled={markCreditMut.isPending}
+                            className="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 text-xs font-bold cursor-pointer"
+                          >
+                            Mark Credit
+                          </button>
+                        )}
+                      </>
+                    )}
+
+                    <button
+                      onClick={() => setViewingPayment(p)}
+                      className="px-2.5 py-1.5 rounded-lg bg-surface-100 dark:bg-surface-700 text-surface-700 dark:text-surface-200 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                    >
+                      <Eye className="h-3.5 w-3.5" /> Details
+                    </button>
+
+                    {isCashPending && (
+                      <>
+                        <button
+                          onClick={() => approveCashMut.mutate(p.id)}
+                          disabled={approveCashMut.isPending}
+                          className="px-2.5 py-1.5 rounded-lg bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Check className="h-3.5 w-3.5" /> Approve
+                        </button>
+                        <button
+                          onClick={() => { setRejectingUpi(p); setUpiRejectReason(''); }}
+                          disabled={rejectUpiMut.isPending}
+                          className="px-2.5 py-1.5 rounded-lg bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" /> Reject
+                        </button>
+                      </>
+                    )}
+
+                    {isUpiPending && (
+                      <>
+                        <button
+                          onClick={() => verifyUpiMut.mutate(p.id)}
+                          disabled={verifyUpiMut.isPending}
+                          className="px-2.5 py-1.5 rounded-lg bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Check className="h-3.5 w-3.5" /> Verify
+                        </button>
+                        <button
+                          onClick={() => { setRejectingUpi(p); setUpiRejectReason(''); }}
+                          disabled={rejectUpiMut.isPending}
+                          className="px-2.5 py-1.5 rounded-lg bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" /> Reject
+                        </button>
+                      </>
+                    )}
+
+                    {isChequePending && (
+                      <>
+                        <button
+                          onClick={() => chequeStatusMut.mutate({ paymentId: p.id, status: 'cleared' })}
+                          disabled={chequeStatusMut.isPending}
+                          className="px-2.5 py-1.5 rounded-lg bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Check className="h-3.5 w-3.5" /> Clear
+                        </button>
+                        <button
+                          onClick={() => chequeStatusMut.mutate({ paymentId: p.id, status: 'bounced' })}
+                          disabled={chequeStatusMut.isPending}
+                          className="px-2.5 py-1.5 rounded-lg bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" /> Bounce
+                        </button>
+                      </>
+                    )}
+
+                    {!p.is_pending_credit && isPaid && !isReversed && (
+                      <button
+                        onClick={() => { setReversingPayment(p); setReversalReason(''); }}
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" /> Reverse
+                      </button>
+                    )}
+
+                    {canDelete && !p.is_pending_credit && !isGenuineSettled && (
+                      <button
+                        onClick={() => { setDeletingPayment(p); setDeleteReason(''); }}
+                        className="px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" /> Delete
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Desktop / Tablet Table */}
+          <div className="hidden md:block bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-2xl overflow-x-auto shadow-xs">
+            <table className="dt-table">
             <thead>
               <tr>
                 <th>Date</th>
@@ -937,6 +1172,7 @@ export function PaymentsPage() {
             </tbody>
           </table>
         </div>
+        </>
       )}
 
       {/* ── RECORD PAYMENT MODAL ────────────────────────────────────────── */}

@@ -147,7 +147,7 @@ export function PartiesPage() {
   return (
     <div>
       <PageHeader title="Parties (Customers)" description="Manage wholesale customers, routes, and outstanding balances" actions={<Button icon={<Plus className="h-4 w-4" />} onClick={openCreate}>Add Party</Button>} />
-      <div className="mb-4 max-w-xs">
+      <div className="mb-4 w-full sm:max-w-xs">
         <div className="relative">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-surface-400" />
           <input type="text" placeholder="Search party code, name, city…" value={search} onChange={(e) => setSearch(e.target.value)} className="w-full h-9 pl-9 pr-3 text-sm border border-surface-300 dark:border-surface-600 rounded-lg bg-white dark:bg-surface-800 text-surface-900 dark:text-surface-100 placeholder:text-surface-400 focus:outline-none focus:ring-2 focus:ring-primary-500/40 focus:ring-offset-1 dark:focus:ring-offset-surface-900" />
@@ -157,8 +157,68 @@ export function PartiesPage() {
       {filtered.length === 0 ? (
         <EmptyState icon={<Building2 className="h-10 w-10" />} title="No parties found" description={search ? 'Try a different search' : 'Add your first customer party'} action={!search ? <Button size="sm" onClick={openCreate}>Add Party</Button> : undefined} />
       ) : (
-        <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl overflow-hidden">
-          <table className="dt-table">
+        <>
+          {/* Mobile Cards */}
+          <div className="md:hidden space-y-3">
+            {filtered.map(({ primary: p, aliasCodes, effectiveOutstanding, pendingUpi, pendingCheque, pendingCashApproval, hasIncompleteLedger }) => (
+              <div key={p.id} className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl p-3.5 space-y-2.5 shadow-2xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-mono text-[11px] bg-surface-100 dark:bg-surface-700 text-surface-800 dark:text-surface-200 px-1.5 py-0.5 rounded font-medium">{p.code}</span>
+                      {aliasCodes.length > 0 && (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300">
+                          Also: {aliasCodes.join(', ')}
+                        </span>
+                      )}
+                      <StatusBadge status={p.status} />
+                    </div>
+                    <div className="font-semibold text-sm text-surface-900 dark:text-surface-100 mt-1 break-words">{p.name}</div>
+                  </div>
+                  <div className="text-right flex-shrink-0">
+                    <div className={`text-base font-bold tabular-nums ${effectiveOutstanding > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-surface-700 dark:text-surface-300'}`}>
+                      {formatCurrency(effectiveOutstanding)}
+                    </div>
+                    <div className="text-[10px] text-surface-400">Outstanding</div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-600 dark:text-surface-400">
+                  <span>{p.route ? `${p.route.name} (${p.route.code})` : 'Unassigned route'}</span>
+                  {p.phone && <span className="flex items-center gap-1"><Phone className="h-3 w-3" /> {p.phone}</span>}
+                  {p.city && <span className="flex items-center gap-1"><MapPin className="h-3 w-3" /> {p.city}</span>}
+                </div>
+
+                {(hasIncompleteLedger || pendingUpi > 0 || pendingCheque > 0 || pendingCashApproval > 0) && (
+                  <div className="text-[11px] space-y-0.5 pt-1 border-t border-surface-100 dark:border-surface-700/70">
+                    {hasIncompleteLedger && <div className="text-amber-600 dark:text-amber-400">Legacy ledger incomplete</div>}
+                    {(pendingUpi > 0 || pendingCheque > 0 || pendingCashApproval > 0) && (
+                      <div className="text-indigo-600 dark:text-indigo-400 font-medium">
+                        {[
+                          pendingCashApproval > 0 ? `Pending Cash: ${formatCurrency(pendingCashApproval)}` : '',
+                          pendingUpi > 0 ? `Pending UPI: ${formatCurrency(pendingUpi)}` : '',
+                          pendingCheque > 0 ? `Pending Chq: ${formatCurrency(pendingCheque)}` : '',
+                        ].filter(Boolean).join(' • ')}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-surface-100 dark:border-surface-700">
+                  <Button size="sm" variant="outline" icon={<Edit2 className="h-3.5 w-3.5" />} onClick={() => openEdit(p)}>
+                    Edit
+                  </Button>
+                  <Button size="sm" variant="danger" icon={<Trash2 className="h-3.5 w-3.5" />} onClick={() => deleteMut.mutate(p.id)}>
+                    Delete
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Desktop / Tablet Table */}
+          <div className="hidden md:block bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl overflow-x-auto">
+            <table className="dt-table">
             <thead>
               <tr>
                 <th>Code & Name</th>
@@ -232,6 +292,7 @@ export function PartiesPage() {
             </tbody>
           </table>
         </div>
+        </>
       )}
 
       <Modal open={modalOpen} onClose={closeModal} title={editing ? 'Edit Party' : 'Add Party'} footer={<><Button variant="secondary" onClick={closeModal}>Cancel</Button><Button loading={createMut.isPending || updateMut.isPending} onClick={() => (document.getElementById('party-form') as HTMLFormElement)?.requestSubmit()}>{editing ? 'Save' : 'Add Party'}</Button></>}>

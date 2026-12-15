@@ -1114,6 +1114,7 @@ export function ReportsPage() {
               </div>
             </div>
 
+            <div className="overflow-x-auto">
             <table className="dt-table w-full text-xs">
               <thead>
                 <tr>
@@ -1285,6 +1286,7 @@ export function ReportsPage() {
                 </tfoot>
               )}
             </table>
+            </div>
           </div>
         )}
 
@@ -1727,6 +1729,7 @@ export function ReportsPage() {
                 </p>
               </div>
             </div>
+            <div className="overflow-x-auto">
             <table className="dt-table w-full">
               <thead>
                 <tr>
@@ -1796,6 +1799,7 @@ export function ReportsPage() {
                 })}
               </tbody>
             </table>
+            </div>
           </div>
         )}
 
@@ -1818,6 +1822,7 @@ export function ReportsPage() {
                 </div>
               </div>
             </div>
+            <div className="overflow-x-auto">
             <table className="dt-table w-full">
               <thead>
                 <tr>
@@ -1881,6 +1886,7 @@ export function ReportsPage() {
                   })}
               </tbody>
             </table>
+            </div>
           </div>
         )}
 
@@ -1973,6 +1979,7 @@ export function ReportsPage() {
             {diLoading ? (
               <div className="p-10 text-center text-xs text-surface-400">Loading SKU data…</div>
             ) : (
+              <div className="overflow-x-auto">
               <table className="dt-table w-full text-xs">
                 <thead>
                   <tr>
@@ -2061,6 +2068,7 @@ export function ReportsPage() {
                   );
                 })()}
               </table>
+              </div>
             )}
           </div>
         )}
@@ -2078,6 +2086,7 @@ export function ReportsPage() {
                 </p>
               </div>
             </div>
+            <div className="overflow-x-auto">
             <table className="dt-table w-full text-xs">
               <thead>
                 <tr>
@@ -2162,6 +2171,7 @@ export function ReportsPage() {
                 </tfoot>
               )}
             </table>
+            </div>
           </div>
         )}
       </Card>

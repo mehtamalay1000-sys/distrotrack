@@ -623,7 +623,7 @@ export function ImportPage() {
 
           {/* Tab 1: Party Reconciliation Summary Table */}
           {activeTab === 'summary' && (
-            <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl overflow-hidden">
+            <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl overflow-x-auto">
               <table className="dt-table">
                 <thead>
                   <tr>
@@ -729,7 +729,7 @@ export function ImportPage() {
               </div>
 
               {/* SKU Table */}
-              <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl overflow-hidden">
+              <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl overflow-x-auto">
                 <table className="dt-table">
                   <thead>
                     <tr>

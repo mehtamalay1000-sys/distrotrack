@@ -137,7 +137,7 @@ export function PicklistsPage() {
       />
 
       <div className="flex flex-col sm:flex-row gap-3 mb-4">
-        <div className="relative max-w-xs flex-1">
+        <div className="relative w-full sm:max-w-xs flex-1">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-surface-400" />
           <input
             type="text"
@@ -147,7 +147,7 @@ export function PicklistsPage() {
             className="w-full h-9 pl-9 pr-3 text-sm border border-surface-300 dark:border-surface-600 rounded-lg bg-white dark:bg-surface-800 text-surface-900 dark:text-surface-100 placeholder:text-surface-400 focus:outline-none focus:ring-2 focus:ring-primary-500/40 focus:ring-offset-1 dark:focus:ring-offset-surface-900"
           />
         </div>
-        <div className="w-48">
+        <div className="w-full sm:w-48">
           <Select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
@@ -170,8 +170,84 @@ export function PicklistsPage() {
           action={!search ? <Button size="sm" onClick={() => navigate('/admin/import')}>Import SAP PDF</Button> : undefined}
         />
       ) : (
-        <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl overflow-hidden">
-          <table className="dt-table">
+        <>
+          {/* Mobile Cards */}
+          <div className="md:hidden space-y-3">
+            {filtered.map((pl) => (
+              <div key={pl.id} className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl p-3.5 space-y-2.5 shadow-2xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono text-xs bg-surface-100 dark:bg-surface-700 text-surface-900 dark:text-surface-100 px-2 py-0.5 rounded font-bold">
+                        {pl.picklist_number}
+                      </span>
+                      <StatusBadge status={pl.status} />
+                    </div>
+                    <div className="text-xs font-medium text-surface-700 dark:text-surface-300 mt-1">
+                      {pl.route ? `${pl.route.name} (${pl.route.code})` : 'No route'} • {formatDate(pl.date)}
+                    </div>
+                  </div>
+                  <div className="text-right flex-shrink-0">
+                    <div className="text-sm font-bold text-primary-700 dark:text-primary-400 tabular-nums">{formatCurrency(pl.total_amount)}</div>
+                    <div className="text-[10px] text-surface-500">{pl.total_items} SKUs</div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-surface-400 mb-1">Assigned Worker</label>
+                  <select
+                    value={pl.worker_id || ''}
+                    onChange={(e) => assignMut.mutate({ id: pl.id, workerId: e.target.value || null })}
+                    className="w-full h-9 text-xs bg-surface-50 dark:bg-surface-700 border border-surface-200 dark:border-surface-600 text-surface-900 dark:text-surface-100 rounded-lg px-2.5 outline-none font-medium cursor-pointer"
+                  >
+                    <option value="">-- Unassigned --</option>
+                    {workers.map((w) => (
+                      <option key={w.id} value={w.id}>{w.name}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-surface-100 dark:border-surface-700">
+                  <Button size="sm" variant="outline" icon={<Eye className="h-3.5 w-3.5" />} onClick={() => navigate(`/admin/picklists/${pl.id}`)}>
+                    Details
+                  </Button>
+                  {pl.status !== 'completed' && (
+                    <Button size="sm" variant="secondary" icon={<CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />} onClick={() => statusMut.mutate({ id: pl.id, status: 'completed' })}>
+                      Complete
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon={<DollarSign className="h-3.5 w-3.5 text-amber-600" />}
+                    onClick={() => { setResetReason(''); setResettingSession({ picklist: pl, mode: 'payments_only' }); }}
+                  >
+                    Reset Pay
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon={<RotateCcw className="h-3.5 w-3.5 text-rose-600" />}
+                    onClick={() => { setResetReason(''); setResettingSession({ picklist: pl, mode: 'entire_route' }); }}
+                  >
+                    Reset Route
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    icon={<Trash2 className="h-3.5 w-3.5" />}
+                    onClick={() => { setDeletingPicklist(pl); setDeleteReason(''); setDeleteConfirmText(''); }}
+                  >
+                    Delete
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Desktop / Tablet Table */}
+          <div className="hidden md:block bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl overflow-x-auto">
+            <table className="dt-table">
             <thead>
               <tr>
                 <th>Picklist #</th>
@@ -271,6 +347,7 @@ export function PicklistsPage() {
             </tbody>
           </table>
         </div>
+        </>
       )}
 
       {/* Delete Picklist Session Confirmation Modal */}

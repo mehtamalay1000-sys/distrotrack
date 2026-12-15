@@ -152,9 +152,15 @@ export async function createExpense(input: CreateExpenseInput): Promise<Expense>
         return savedRow as Expense;
       }
     } else if (error) {
-      console.warn('[ExpenseService] RPC create_expense error, falling back:', error.message);
+      console.warn('[ExpenseService] RPC create_expense error:', error.message);
+      if (!isMockMode()) {
+        throw new Error(error.message);
+      }
     }
-  } catch (err) {
+  } catch (err: any) {
+    if (!isMockMode()) {
+      throw err instanceof Error ? err : new Error(String(err));
+    }
     console.warn('[ExpenseService] createExpense RPC failed:', err);
   }
 

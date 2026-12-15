@@ -427,7 +427,7 @@ export function PendingCollectionsPanel({ compact = false, maxRows = 10 }: Pendi
     <>
       <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-2xl overflow-hidden">
         {/* Header */}
-        <div className="p-4 border-b border-surface-200 dark:border-surface-700 bg-amber-50 dark:bg-amber-950/20 flex items-center justify-between">
+        <div className="p-4 border-b border-surface-200 dark:border-surface-700 bg-amber-50 dark:bg-amber-950/20 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <div className="h-8 w-8 rounded-xl bg-amber-500 text-white flex items-center justify-center shadow-sm">
               <Clock className="h-4 w-4" />
@@ -468,67 +468,70 @@ export function PendingCollectionsPanel({ compact = false, maxRows = 10 }: Pendi
         ) : (
           <div className="divide-y divide-surface-100 dark:divide-surface-700">
             {filtered.map(item => (
-              <div key={item.delivery_id} className="p-3.5 flex items-center gap-3 hover:bg-surface-50 dark:hover:bg-surface-700/30 transition-colors">
-                {/* Party Icon */}
-                <div className="h-9 w-9 rounded-xl bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400 flex items-center justify-center flex-shrink-0">
-                  <Building2 className="h-4 w-4" />
-                </div>
+              <div key={item.delivery_id} className="p-3.5 flex flex-col sm:flex-row sm:items-center gap-3 hover:bg-surface-50 dark:hover:bg-surface-700/30 transition-colors">
+                <div className="flex items-start sm:items-center gap-3 flex-1 min-w-0">
+                  {/* Party Icon */}
+                  <div className="h-9 w-9 rounded-xl bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400 flex items-center justify-center flex-shrink-0">
+                    <Building2 className="h-4 w-4" />
+                  </div>
 
-                {/* Party + Invoice info */}
-                <div className="flex-1 min-w-0">
-                  <div className="text-sm font-bold text-surface-900 dark:text-white truncate">{item.party_name}</div>
-                  <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-                    {item.party_code && (
-                      <span className="text-[10px] text-surface-500 font-mono">{item.party_code}</span>
-                    )}
-                    {item.invoice_number && (
-                      <span className="text-[10px] text-blue-600 dark:text-blue-400 font-semibold flex items-center gap-0.5">
-                        <FileText className="h-2.5 w-2.5" />{item.invoice_number}
-                      </span>
-                    )}
-                    {item.route_name && (
-                      <span className="text-[10px] text-surface-400">{item.route_name}</span>
-                    )}
-                    {item.days_outstanding > 0 && (
-                      <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
-                        item.days_outstanding > 7
-                          ? 'bg-rose-100 dark:bg-rose-900/30 text-rose-700 dark:text-rose-400'
-                          : 'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400'
-                      }`}>
-                        {item.days_outstanding}d
-                      </span>
-                    )}
+                  {/* Party + Invoice info */}
+                  <div className="flex-1 min-w-0">
+                    <div className="text-sm font-bold text-surface-900 dark:text-white truncate">{item.party_name}</div>
+                    <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                      {item.party_code && (
+                        <span className="text-[10px] text-surface-500 font-mono">{item.party_code}</span>
+                      )}
+                      {item.invoice_number && (
+                        <span className="text-[10px] text-blue-600 dark:text-blue-400 font-semibold flex items-center gap-0.5">
+                          <FileText className="h-2.5 w-2.5" />{item.invoice_number}
+                        </span>
+                      )}
+                      {item.route_name && (
+                        <span className="text-[10px] text-surface-400">{item.route_name}</span>
+                      )}
+                      {item.days_outstanding > 0 && (
+                        <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
+                          item.days_outstanding > 7
+                            ? 'bg-rose-100 dark:bg-rose-900/30 text-rose-700 dark:text-rose-400'
+                            : 'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400'
+                        }`}>
+                          {item.days_outstanding}d
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
 
-                {/* Amounts */}
-                <div className="text-right flex-shrink-0">
-                  <div className="text-sm font-extrabold text-amber-700 dark:text-amber-300">
-                    {formatCurrency(item.pending_amount)}
+                {/* Amounts + Actions */}
+                <div className="flex items-center justify-between sm:justify-end gap-3 pl-12 sm:pl-0 flex-shrink-0">
+                  <div className="text-left sm:text-right flex-shrink-0">
+                    <div className="text-sm font-extrabold text-amber-700 dark:text-amber-300 tabular-nums">
+                      {formatCurrency(item.pending_amount)}
+                    </div>
+                    <div className="text-[10px] text-surface-400 tabular-nums">
+                      of {formatCurrency(item.sale_amount)}
+                    </div>
                   </div>
-                  <div className="text-[10px] text-surface-400">
-                    of {formatCurrency(item.sale_amount)}
-                  </div>
-                </div>
 
-                {/* Actions */}
-                <div className="flex items-center gap-1.5 flex-shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => handleMarkCredit(item)}
-                    className="flex items-center gap-1 px-2.5 py-1.5 border border-amber-300 dark:border-amber-700 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-300 rounded-xl text-[11px] font-bold transition-colors cursor-pointer"
-                    title="Mark remaining unpaid balance as explicit Credit/Udhari"
-                  >
-                    Mark Credit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedItem(item)}
-                    className="flex items-center gap-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-sm"
-                  >
-                    <IndianRupee className="h-3 w-3" />
-                    Collect
-                  </button>
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleMarkCredit(item)}
+                      className="flex items-center gap-1 px-2.5 py-1.5 border border-amber-300 dark:border-amber-700 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-300 rounded-xl text-[11px] font-bold transition-colors cursor-pointer"
+                      title="Mark remaining unpaid balance as explicit Credit/Udhari"
+                    >
+                      Mark Credit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedItem(item)}
+                      className="flex items-center gap-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-sm"
+                    >
+                      <IndianRupee className="h-3 w-3" />
+                      Collect
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}

@@ -121,7 +121,7 @@ BEGIN
 
     -- ── Test 2: Canonical SAP Customer Code Matching ─────────────────────────
     INSERT INTO public.parties (code, name, route_id, outstanding_amount, status)
-    VALUES (v_sap_digits, 'ANIKET KIRANA DUP', v_route_id, 0, 'active')
+    VALUES (v_sap_digits, 'ANIKET KIRANA TEST', v_route_id, 0, 'active')
     RETURNING id INTO v_party_dup_raw;
 
     v_res_1 := public.find_or_create_party_by_sap_code(v_sap_digits, 'ANIKET KIRANA TEST', v_route_id);
@@ -133,6 +133,16 @@ BEGIN
 
     IF public.normalize_party_code('CUST-A1') <> 'CUST-A1' THEN
         RAISE EXCEPTION 'Test 2b failed: non-SAP code CUST-A1 should not be altered';
+    END IF;
+
+    v_err_caught := false;
+    BEGIN
+        PERFORM public.find_or_create_party_by_sap_code(v_sap_digits, 'CONFLICTING CUSTOMER NAME', v_route_id);
+    EXCEPTION WHEN OTHERS THEN
+        v_err_caught := true;
+    END;
+    IF NOT v_err_caught THEN
+        RAISE EXCEPTION 'Test 2c failed: conflicting customer name on existing SAP code was not rejected';
     END IF;
 
     -- ── Test 3: Idempotent admin_complete_route & Reconciliation Guard ───────

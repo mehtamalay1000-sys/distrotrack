@@ -176,6 +176,7 @@ export function ExpensesPage() {
       route_id: form.route_id || undefined,
       worker_id: form.worker_id || undefined,
       worker_name: selectedWorker ? selectedWorker.name : undefined,
+      status: 'approved',
       visible_to_worker: form.visible_to_worker,
     });
   }
@@ -350,14 +351,14 @@ export function ExpensesPage() {
       </div>
 
       {/* ── Filters Bar ─────────────────────────────────────────────── */}
-      <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-2xl p-3 shadow-xs flex flex-wrap items-center justify-between gap-3">
+      <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-2xl p-3 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         {/* Status Tabs */}
-        <div className="flex items-center gap-1.5 overflow-x-auto">
+        <div className="flex items-center gap-1.5 overflow-x-auto max-w-full pb-1 lg:pb-0">
           {(['all', 'pending', 'approved', 'rejected', 'reversed'] as const).map((st) => (
             <button
               key={st}
               onClick={() => setStatusFilter(st)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all capitalize cursor-pointer ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all capitalize cursor-pointer flex-shrink-0 ${
                 statusFilter === st
                   ? 'bg-blue-600 text-white shadow-xs'
                   : 'text-surface-600 dark:text-surface-400 hover:bg-surface-100 dark:hover:bg-surface-700'
@@ -374,11 +375,11 @@ export function ExpensesPage() {
         </div>
 
         {/* Category & Payment Method dropdowns */}
-        <div className="flex items-center gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex items-center gap-2 w-full lg:w-auto">
           <select
             value={categoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value)}
-            className="h-8 px-2.5 text-xs font-medium border border-surface-300 dark:border-surface-600 rounded-lg bg-surface-50 dark:bg-surface-900 text-surface-800 dark:text-surface-200 outline-none"
+            className="w-full lg:w-auto h-9 lg:h-8 px-2.5 text-xs font-medium border border-surface-300 dark:border-surface-600 rounded-lg bg-surface-50 dark:bg-surface-900 text-surface-800 dark:text-surface-200 outline-none"
           >
             <option value="all">All Categories</option>
             {EXPENSE_CATEGORIES.map((c) => (
@@ -389,7 +390,7 @@ export function ExpensesPage() {
           <select
             value={methodFilter}
             onChange={(e) => setMethodFilter(e.target.value)}
-            className="h-8 px-2.5 text-xs font-medium border border-surface-300 dark:border-surface-600 rounded-lg bg-surface-50 dark:bg-surface-900 text-surface-800 dark:text-surface-200 outline-none"
+            className="w-full lg:w-auto h-9 lg:h-8 px-2.5 text-xs font-medium border border-surface-300 dark:border-surface-600 rounded-lg bg-surface-50 dark:bg-surface-900 text-surface-800 dark:text-surface-200 outline-none"
           >
             <option value="all">All Payment Methods</option>
             <option value="cash">Cash Only</option>
@@ -413,9 +414,98 @@ export function ExpensesPage() {
           }
         />
       ) : (
-        <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-2xl overflow-hidden shadow-xs">
-          <div className="overflow-x-auto">
-            <table className="dt-table w-full">
+        <>
+          {/* Mobile Cards */}
+          <div className="md:hidden space-y-3">
+            {filteredExpenses.map((e) => {
+              const workerDisplayName = e.worker?.name || e.worker_name || 'Admin';
+              const isWorkerSubmitted = !!(e.worker_id || e.worker_name);
+              const catObj = EXPENSE_CATEGORIES.find((c) => c.value === e.category);
+              const catLabel = catObj ? catObj.label : e.category;
+
+              return (
+                <div key={e.id} className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-2xl p-3.5 space-y-2.5 shadow-2xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-bold px-2 py-0.5 rounded-md bg-surface-100 dark:bg-surface-700 text-surface-800 dark:text-surface-200">
+                          {catLabel}
+                        </span>
+                        <span className="text-[11px] text-surface-500">{formatDate(e.date)}</span>
+                      </div>
+                      <div className="text-xs text-surface-600 dark:text-surface-300 mt-1 break-words">
+                        {e.description || '—'}
+                      </div>
+                    </div>
+                    <div className="text-right flex-shrink-0">
+                      <div className="text-base font-black text-rose-600 dark:text-rose-400 tabular-nums">{formatCurrency(e.amount)}</div>
+                      <div className="mt-0.5">{getStatusBadge(e.status)}</div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-surface-600 dark:text-surface-400">
+                    <span className="inline-flex items-center gap-1">
+                      <User className="h-3.5 w-3.5 text-surface-400" /> {workerDisplayName}
+                    </span>
+                    {isWorkerSubmitted && (
+                      <span className="text-[9px] bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 px-1.5 py-0.5 rounded font-semibold border border-blue-200 dark:border-blue-800">
+                        Salesman
+                      </span>
+                    )}
+                    {getPaymentMethodBadge(e.payment_method)}
+                    {e.route && (
+                      <span className="inline-flex items-center gap-1 text-xs">
+                        <Truck className="h-3 w-3 text-primary-500" />
+                        <span className="font-mono font-bold text-primary-600 dark:text-primary-400">{e.route.code}</span>
+                      </span>
+                    )}
+                  </div>
+
+                  {e.status === 'approved' && e.reimbursement_status === 'unpaid' && e.worker_id && (
+                    <div className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">Reimbursement: Unpaid</div>
+                  )}
+                  {e.status === 'approved' && e.reimbursement_status === 'paid' && (
+                    <div className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">Reimbursed</div>
+                  )}
+
+                  {(e.status === 'pending' || e.status === 'approved') && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-surface-100 dark:border-surface-700">
+                      {e.status === 'pending' && (
+                        <>
+                          <button
+                            onClick={() => approveMut.mutate(e.id)}
+                            disabled={approveMut.isPending}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                          >
+                            <Check className="h-3 w-3" /> Approve
+                          </button>
+                          <button
+                            onClick={() => openRejectModal(e)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800 text-xs font-bold cursor-pointer"
+                          >
+                            <X className="h-3 w-3" /> Reject
+                          </button>
+                        </>
+                      )}
+                      {e.status === 'approved' && (
+                        <button
+                          onClick={() => openReverseModal(e)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-surface-100 dark:bg-surface-700 text-surface-600 dark:text-surface-300 text-xs font-medium cursor-pointer"
+                        >
+                          <RotateCcw className="h-3 w-3" /> Reverse
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Desktop / Tablet Table */}
+          <div className="hidden md:block bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-2xl overflow-hidden shadow-xs">
+            <div className="overflow-x-auto">
+              <table className="dt-table w-full">
               <thead>
                 <tr>
                   <th>Date</th>
@@ -477,6 +567,16 @@ export function ExpensesPage() {
                       <td>
                         <div className="space-y-0.5">
                           {getStatusBadge(e.status)}
+                          {e.status === 'approved' && e.reimbursement_status === 'unpaid' && e.worker_id && (
+                            <div className="text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                              Reimbursement: Unpaid
+                            </div>
+                          )}
+                          {e.status === 'approved' && e.reimbursement_status === 'paid' && (
+                            <div className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                              Reimbursed
+                            </div>
+                          )}
                           {e.status === 'rejected' && e.rejection_reason && (
                             <div className="text-[10px] text-rose-500 max-w-xs truncate" title={e.rejection_reason}>
                               Reason: {e.rejection_reason}
@@ -534,6 +634,7 @@ export function ExpensesPage() {
             </table>
           </div>
         </div>
+        </>
       )}
 
       {/* ── Record Expense Modal ─────────────────────────────────────── */}

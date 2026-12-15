@@ -8,6 +8,7 @@ import {
   RotateCcw
 } from 'lucide-react';
 import { getWorkerExpenses, createExpense } from '@/features/expenses/services/expenseService';
+import { getWorkerRouteHistory } from '../services/workerRouteService';
 import { formatCurrency, formatDate, getLocalDateString } from '@/shared/utils/format';
 import type { ExpensePaymentMethod } from '@/lib/database.types';
 import { QK } from '@/lib/queryKeys';
@@ -37,6 +38,7 @@ export function WorkerExpensesPage() {
     payment_method: 'cash' as ExpensePaymentMethod,
     date: getLocalDateString(),
     description: '',
+    picklist_id: '',
   });
 
   const { data: expenses = [], isLoading } = useQuery({
@@ -45,16 +47,30 @@ export function WorkerExpensesPage() {
     enabled: !!workerId,
   });
 
+  const { data: routeHistory = [] } = useQuery({
+    queryKey: QK.workerHistoryRpc(workerId),
+    queryFn: () => getWorkerRouteHistory(workerId, 30),
+    enabled: !!workerId,
+  });
+  const completedRoutes = routeHistory.filter((r) => r.status === 'completed');
+
   const createMut = useMutation({
     mutationFn: async (input: any) => {
       return await createExpense(input);
     },
-    onSuccess: () => {
+    onSuccess: (saved) => {
       qc.invalidateQueries({ queryKey: ['worker-expenses'] });
       qc.invalidateQueries({ queryKey: ['expenses'] });
       qc.invalidateQueries({ queryKey: QK.masterOperations });
       qc.invalidateQueries({ queryKey: QK.expenses });
-      toast.success('Expense submitted for admin review');
+      qc.invalidateQueries({ queryKey: QK.dashboardStats });
+      qc.invalidateQueries({ queryKey: ['route-profitability'] });
+      qc.invalidateQueries({ queryKey: QK.workerHistoryRpc(workerId) });
+      toast.success(
+        saved.status === 'approved'
+          ? 'Completed-route expense auto-approved (reimbursement unpaid)'
+          : 'Expense submitted for admin review'
+      );
       setModalOpen(false);
       setForm({
         category: WORKER_CATEGORIES[0].value,
@@ -62,6 +78,7 @@ export function WorkerExpensesPage() {
         payment_method: 'cash',
         date: getLocalDateString(),
         description: '',
+        picklist_id: '',
       });
     },
     onError: (e: Error) => toast.error(e.message),
@@ -75,6 +92,8 @@ export function WorkerExpensesPage() {
       return;
     }
 
+    const selectedCompletedRoute = completedRoutes.find((r) => r.picklist_id === form.picklist_id);
+
     createMut.mutate({
       category: form.category,
       amount: numAmount,
@@ -83,6 +102,8 @@ export function WorkerExpensesPage() {
       description: form.description || undefined,
       worker_id: workerId,
       worker_name: workerName,
+      picklist_id: selectedCompletedRoute?.picklist_id || undefined,
+      route_id: selectedCompletedRoute?.route_id || undefined,
       visible_to_worker: true,
     });
   };
@@ -231,9 +252,21 @@ export function WorkerExpensesPage() {
                     </div>
                     <div className="mt-1">
                       {exp.status === 'approved' && (
-                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 rounded-full border border-emerald-200 dark:border-emerald-800">
-                          <CheckCircle2 className="h-2.5 w-2.5" /> Approved
-                        </span>
+                        <div className="flex flex-col items-end gap-0.5">
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 rounded-full border border-emerald-200 dark:border-emerald-800">
+                            <CheckCircle2 className="h-2.5 w-2.5" /> Approved
+                          </span>
+                          {exp.reimbursement_status === 'unpaid' && (
+                            <span className="text-[9px] font-semibold text-amber-600 dark:text-amber-400">
+                              Reimb: Unpaid
+                            </span>
+                          )}
+                          {exp.reimbursement_status === 'paid' && (
+                            <span className="text-[9px] font-semibold text-emerald-600 dark:text-emerald-400">
+                              Reimbursed
+                            </span>
+                          )}
+                        </div>
                       )}
                       {exp.status === 'pending' && (
                         <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/50 px-2 py-0.5 rounded-full border border-amber-200 dark:border-amber-800">
@@ -347,8 +380,30 @@ export function WorkerExpensesPage() {
                 />
               </div>
 
+              {completedRoutes.length > 0 && (
+                <div>
+                  <label className="block text-xs font-semibold text-surface-700 dark:text-surface-300 mb-1">
+                    Completed Route (Optional — Auto-Approved)
+                  </label>
+                  <select
+                    value={form.picklist_id}
+                    onChange={(e) => setForm({ ...form, picklist_id: e.target.value })}
+                    className="w-full h-10 px-3 rounded-xl border border-surface-300 dark:border-surface-600 bg-white dark:bg-surface-900 text-sm font-medium text-surface-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none"
+                  >
+                    <option value="">General / Unlinked (Requires Admin Review)</option>
+                    {completedRoutes.map((r) => (
+                      <option key={r.picklist_id} value={r.picklist_id}>
+                        {r.route_name || r.picklist_number} ({r.picklist_number} • {formatDate(r.date)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div className="p-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-100 dark:border-blue-900 text-[11px] text-blue-700 dark:text-blue-300">
-                ℹ️ Expenses submitted by salesmen will be verified by the admin before affecting final route cash settlement.
+                {form.picklist_id
+                  ? '✓ Expenses claimed for your completed route are auto-approved into route totals without reopening the route. Reimbursement remains unpaid until settled.'
+                  : 'ℹ️ General expenses submitted by salesmen will be reviewed by the admin before affecting totals.'}
               </div>
 
               <div className="flex gap-2 pt-2">

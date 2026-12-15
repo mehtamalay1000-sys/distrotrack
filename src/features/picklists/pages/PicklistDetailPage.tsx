@@ -472,6 +472,7 @@ export function PicklistDetailPage() {
             No item lines found for this picklist. Items appear here when imported with PDF parsing.
           </div>
         ) : (
+          <div className="overflow-x-auto">
           <table className="dt-table">
             <thead>
               <tr>
@@ -499,6 +500,7 @@ export function PicklistDetailPage() {
               ))}
             </tbody>
           </table>
+          </div>
         )}
       </div>
     </div>

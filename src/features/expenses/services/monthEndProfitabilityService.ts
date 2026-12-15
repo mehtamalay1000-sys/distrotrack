@@ -54,7 +54,10 @@ export async function getMonthEndPurchaseMargin(
       p_month: month,
     });
 
-    if (!error && data && data.success) {
+    if (error) {
+      throw new Error(error.message || 'Failed to load month-end purchase margin from Supabase.');
+    }
+    if (data && data.success) {
       return {
         success: true,
         year: Number(data.year),

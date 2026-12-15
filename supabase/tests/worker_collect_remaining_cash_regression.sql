@@ -171,7 +171,7 @@ BEGIN
         INSERT INTO _bc_results VALUES (1, 'Physical cash receipt confirmation required', 'PASS', SQLERRM);
     END;
 
-    -- TEST 2: Mixed payment modes -> completes eligible pending/OFD deliveries (d1, d2) with pending Admin-approval cash
+    -- TEST 2: Mixed payment modes -> completes eligible pending/OFD deliveries (d1, d2) as DIRECT collected cash; individual cash (d7) stays pending Admin approval
     v_res := public.worker_collect_remaining_cash_with_ledger(v_pl_id, ARRAY[v_d1, v_d2], true, 'bc:batch1');
     SELECT status INTO v_pl_status FROM public.picklists WHERE id = v_pl_id;
     SELECT status INTO v_pay1_status FROM public.payments WHERE delivery_id = v_d1 ORDER BY created_at DESC LIMIT 1;
@@ -183,12 +183,13 @@ BEGIN
     IF (v_res->>'collected_count')::int = 2
        AND (v_res->>'total_collected_amount')::numeric = 3000
        AND v_pl_status = 'in_progress'
-       AND v_pay1_status = 'pending' AND v_pay2_status = 'pending'
-       AND COALESCE(v_coll1, 0) = 0 AND COALESCE(v_coll2, 0) = 0
-       AND v_out3 = 1500 THEN
-        INSERT INTO _bc_results VALUES (2, 'Mixed modes: completes d1/d2 as pending Admin approval; route stays in_progress', 'PASS', 'count=2, total=3000, cash_status=pending, realized=0, p3_credit=1500');
+       AND v_pay1_status = 'collected' AND v_pay2_status = 'collected'
+       AND v_coll1 = 1000 AND v_coll2 = 2000
+       AND v_out3 = 1500
+       AND EXISTS (SELECT 1 FROM public.payments WHERE delivery_id = v_d7 AND status = 'pending') THEN
+        INSERT INTO _bc_results VALUES (2, 'Mixed modes: bulk cash directly collected; individual cash stays pending; route stays in_progress', 'PASS', 'count=2, total=3000, bulk_status=collected, coll1=1000, coll2=2000, d7_individual=pending, p3_credit=1500');
     ELSE
-        INSERT INTO _bc_results VALUES (2, 'Mixed modes: completes d1/d2 as pending Admin approval; route stays in_progress', 'FAIL', format('res=%s pl=%s p1s=%s p2s=%s coll1=%s out3=%s', v_res, v_pl_status, v_pay1_status, v_pay2_status, v_coll1, v_out3));
+        INSERT INTO _bc_results VALUES (2, 'Mixed modes: bulk cash directly collected; individual cash stays pending; route stays in_progress', 'FAIL', format('res=%s pl=%s p1s=%s p2s=%s coll1=%s coll2=%s out3=%s', v_res, v_pl_status, v_pay1_status, v_pay2_status, v_coll1, v_coll2, v_out3));
     END IF;
 
     -- TEST 3: Duplicate click / repeated call rejected with 0 duplicate payments
@@ -204,15 +205,15 @@ BEGIN
         END IF;
     END;
 
-    -- TEST 4: Worker Undo works on pending bulk-collected cash payment before Admin approval
-    SELECT id INTO v_pay1_id FROM public.payments WHERE delivery_id = v_d1 AND status = 'pending' LIMIT 1;
+    -- TEST 4: Worker Undo works on directly collected bulk-cash payment before route finalization (reverses ledger & restores outstanding)
+    SELECT id INTO v_pay1_id FROM public.payments WHERE delivery_id = v_d1 AND status = 'collected' LIMIT 1;
     PERFORM public.worker_undo_payment_with_ledger(v_pay1_id, 'Undo bulk item 1');
     SELECT count(*) INTO v_cnt FROM public.payments WHERE delivery_id = v_d1 AND status NOT IN ('reversed', 'cancelled', 'rejected');
     SELECT collected_amount INTO v_coll1 FROM public.deliveries WHERE id = v_d1;
     IF v_cnt = 0 AND COALESCE(v_coll1, 0) = 0 THEN
-        INSERT INTO _bc_results VALUES (4, 'Worker Undo works on pending bulk-collected payment before Admin approval', 'PASS', 'Active/pending payments=0, collected=0');
+        INSERT INTO _bc_results VALUES (4, 'Worker Undo works on directly collected bulk-cash payment before route finalization', 'PASS', 'Active payments=0, collected=0');
     ELSE
-        INSERT INTO _bc_results VALUES (4, 'Worker Undo works on pending bulk-collected payment before Admin approval', 'FAIL', format('cnt=%s coll1=%s', v_cnt, v_coll1));
+        INSERT INTO _bc_results VALUES (4, 'Worker Undo works on directly collected bulk-cash payment before route finalization', 'FAIL', format('cnt=%s coll1=%s', v_cnt, v_coll1));
     END IF;
 
     -- TEST 5: Atomic rollback when explicit p_delivery_ids includes an ineligible delivery (v_d8 pending + v_d3 credit)
@@ -228,24 +229,24 @@ BEGIN
         END IF;
     END;
 
-    -- TEST 6: Admin Bulk Approval realizes cash & posts ledger credit exactly once
-    SELECT id INTO v_pay2_id FROM public.payments WHERE delivery_id = v_d2 AND status = 'pending' LIMIT 1;
+    -- TEST 6: Direct Bulk Cash already realized collection & posted ledger credit exactly once (no duplicate on bulk approve)
+    SELECT id INTO v_pay2_id FROM public.payments WHERE delivery_id = v_d2 AND status = 'collected' LIMIT 1;
     PERFORM set_config('request.jwt.claim.role', 'service_role', true);
     PERFORM set_config('request.jwt.claim.sub', '', true);
 
-    v_apr_res := public.approve_worker_payments_bulk(ARRAY[v_pay2_id], 'Admin approved bulk cash', 'test_admin');
-    v_apr_dup := public.approve_worker_payments_bulk(ARRAY[v_pay2_id], 'Admin duplicate approval', 'test_admin');
+    v_apr_res := public.approve_worker_payments_bulk(ARRAY[v_pay2_id], 'Idempotent check on already-collected bulk cash', 'test_admin');
+    v_apr_dup := public.approve_worker_payments_bulk(ARRAY[v_pay2_id], 'Second idempotent check', 'test_admin');
 
     SELECT collected_amount INTO v_coll2 FROM public.deliveries WHERE id = v_d2;
     SELECT outstanding_amount INTO v_out2 FROM public.parties WHERE id = v_p2;
     SELECT count(*) INTO v_ledg_cnt FROM public.party_financial_ledger WHERE payment_id = v_pay2_id AND entry_type = 'payment' AND status = 'valid';
 
-    IF (v_apr_res->>'approved_count')::int = 1
+    IF (v_apr_res->>'already_approved_count')::int = 1
        AND (v_apr_dup->>'already_approved_count')::int = 1
        AND v_coll2 = 2000 AND v_out2 = 0 AND v_ledg_cnt = 1 THEN
-        INSERT INTO _bc_results VALUES (6, 'Admin Bulk Approval realizes cash & posts ledger credit exactly once', 'PASS', 'approved=1, dup_skipped=1, coll2=2000, out2=0, ledger_rows=1');
+        INSERT INTO _bc_results VALUES (6, 'Direct Bulk Cash realizes cash & posts ledger credit exactly once', 'PASS', 'already_collected=1, dup_skipped=1, coll2=2000, out2=0, ledger_rows=1');
     ELSE
-        INSERT INTO _bc_results VALUES (6, 'Admin Bulk Approval realizes cash & posts ledger credit exactly once', 'FAIL', format('apr=%s dup=%s coll2=%s out2=%s ledg=%s', v_apr_res, v_apr_dup, v_coll2, v_out2, v_ledg_cnt));
+        INSERT INTO _bc_results VALUES (6, 'Direct Bulk Cash realizes cash & posts ledger credit exactly once', 'FAIL', format('apr=%s dup=%s coll2=%s out2=%s ledg=%s', v_apr_res, v_apr_dup, v_coll2, v_out2, v_ledg_cnt));
     END IF;
 
     -- TEST 7: Unauthorized other worker rejected (SQLSTATE 42501)

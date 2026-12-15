@@ -283,7 +283,7 @@ export function MasterDataPage() {
                   className="text-xs px-3 py-1.5 border border-surface-200 dark:border-surface-600 rounded-lg bg-white dark:bg-surface-800 text-surface-900 dark:text-surface-100 placeholder:text-surface-400 w-48 focus:outline-none focus:ring-2 focus:ring-primary-500/30 focus:border-primary-500"
                 />
               </div>
-              <div className="max-h-80 overflow-y-auto">
+              <div className="max-h-80 overflow-auto">
                 <table className="dt-table">
                   <thead>
                     <tr>
@@ -338,7 +338,7 @@ export function MasterDataPage() {
                   className="text-xs px-3 py-1.5 border border-surface-200 dark:border-surface-600 rounded-lg bg-white dark:bg-surface-800 text-surface-900 dark:text-surface-100 placeholder:text-surface-400 w-48 focus:outline-none focus:ring-2 focus:ring-primary-500/30 focus:border-primary-500"
                 />
               </div>
-              <div className="max-h-80 overflow-y-auto">
+              <div className="max-h-80 overflow-auto">
                 <table className="dt-table">
                   <thead>
                     <tr>

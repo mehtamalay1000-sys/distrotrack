@@ -587,7 +587,7 @@ export function SapReconciliationPage() {
           {loadingSnapshotItems ? (
             <LoadingState message="Loading snapshot items…" />
           ) : (
-            <div className="border border-surface-200 dark:border-surface-700 rounded-xl overflow-hidden max-h-96 overflow-y-auto">
+            <div className="border border-surface-200 dark:border-surface-700 rounded-xl overflow-auto max-h-96">
               <table className="dt-table">
                 <thead>
                   <tr>

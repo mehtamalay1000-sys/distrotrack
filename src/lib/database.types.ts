@@ -640,6 +640,9 @@ export interface Expense {
   idempotency_key: string | null;
   approved_at: string | null;
   approved_by: string | null;
+  reimbursement_status?: 'unpaid' | 'paid' | 'not_applicable';
+  reimbursed_at?: string | null;
+  reimbursed_by?: string | null;
   rejected_at: string | null;
   rejected_by: string | null;
   rejection_reason: string | null;

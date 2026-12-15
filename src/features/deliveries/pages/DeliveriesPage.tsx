@@ -113,7 +113,7 @@ export function DeliveriesPage() {
 
       {/* Filters */}
       <div className="flex flex-col sm:flex-row gap-3 mb-4">
-        <div className="relative max-w-xs flex-1">
+        <div className="relative w-full sm:max-w-xs flex-1">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-surface-400" />
           <input
             type="text"
@@ -123,7 +123,7 @@ export function DeliveriesPage() {
             className="w-full h-9 pl-9 pr-3 text-sm border border-surface-300 dark:border-surface-600 rounded-lg bg-white dark:bg-surface-800 text-surface-900 dark:text-surface-100 placeholder:text-surface-400 focus:outline-none focus:ring-2 focus:ring-primary-500/40 focus:ring-offset-1 dark:focus:ring-offset-surface-900"
           />
         </div>
-        <div className="w-48">
+        <div className="w-full sm:w-48">
           <Select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
@@ -146,8 +146,155 @@ export function DeliveriesPage() {
           description={search ? 'Try adjusting your filters' : 'Import an SAP Picklist to populate delivery tasks'}
         />
       ) : (
-        <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl overflow-x-auto">
-          <table className="dt-table">
+        <>
+          {/* Mobile Cards */}
+          <div className="md:hidden space-y-3">
+            {filtered.map((d) => {
+              const activePayments = (d.payments || []).filter(
+                (p) =>
+                  !['reversed', 'bounced', 'cancelled', 'rejected'].includes(p.status) &&
+                  p.verification_status !== 'rejected' &&
+                  p.payment_mode !== 'credit'
+              );
+              const realizedPaid = activePayments
+                .filter(
+                  (p) =>
+                    (p.payment_mode === 'cash' && ['collected', 'cleared'].includes(p.status)) ||
+                    (p.payment_mode === 'cheque' && p.status === 'cleared') ||
+                    (p.payment_mode === 'upi' && p.verification_status === 'verified' && ['collected', 'cleared'].includes(p.status))
+                )
+                .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+              const pendingVerificationPaid = activePayments
+                .filter(
+                  (p) =>
+                    (p.payment_mode === 'upi' && p.verification_status === 'pending_verification') ||
+                    (p.payment_mode === 'cheque' && p.status === 'pending')
+                )
+                .reduce((acc, p) => acc + Number(p.amount || 0), 0);
+              const totalCovered = realizedPaid + pendingVerificationPaid;
+
+              const isDelivered = d.status === 'delivered' || d.status === 'partial';
+              const delAmount = isDelivered
+                ? Number(d.delivered_amount ?? d.total_amount ?? d.invoice?.net_amount ?? 0)
+                : Number(d.total_amount ?? d.invoice?.net_amount ?? 0);
+              const remainingBalance = Math.max(0, delAmount - totalCovered);
+              const isPaid = isDelivered && realizedPaid >= delAmount && delAmount > 0;
+              const firstRealPay = activePayments[0];
+              const effectiveMode =
+                (d.is_explicit_credit || d.payment_mode === 'credit') && remainingBalance > 0.01
+                  ? 'credit'
+                  : firstRealPay?.payment_mode || (isPaid ? 'cash' : d.payment_mode) || null;
+              const chequeNo = firstRealPay?.cheque_number || null;
+              const upiRef = firstRealPay?.reference_number || null;
+              const canComplete = d.status === 'pending' || d.status === 'out_for_delivery';
+
+              return (
+                <div key={d.id} className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl p-3.5 space-y-2.5 shadow-2xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold text-sm text-surface-900 dark:text-surface-100 break-words">
+                        {d.party ? d.party.name : 'Unknown Party'}
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap text-[11px] text-surface-500 mt-0.5">
+                        {d.party?.code && <span className="font-mono">{d.party.code}</span>}
+                        <span className="font-mono font-semibold text-surface-700 dark:text-surface-300">
+                          {d.invoice?.invoice_number || d.picklist?.picklist_number || `INV-${d.id.slice(0, 8).toUpperCase()}`}
+                        </span>
+                        <span>• {formatDate(d.delivery_date || d.created_at)}</span>
+                      </div>
+                    </div>
+                    <div className="text-right flex-shrink-0">
+                      <div className="text-base font-bold text-surface-900 dark:text-surface-100 tabular-nums">{formatCurrency(delAmount)}</div>
+                      <div className="mt-0.5"><StatusBadge status={d.status} /></div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {effectiveMode === 'cash' ? (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">Cash</span>
+                    ) : effectiveMode === 'upi' ? (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">UPI {upiRef ? `(${upiRef.slice(0, 10)})` : ''}</span>
+                    ) : effectiveMode === 'cheque' ? (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300">Cheque {chequeNo ? `#${chequeNo}` : ''}</span>
+                    ) : effectiveMode === 'credit' ? (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300">Credit / Udhari</span>
+                    ) : effectiveMode === 'split' ? (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300">Split</span>
+                    ) : (
+                      <span className="text-[11px] text-surface-400">Mode: Pending</span>
+                    )}
+                    {isPaid && (
+                      <span className="text-[10px] bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 font-semibold px-1.5 py-0.5 rounded">
+                        Paid ({formatCurrency(realizedPaid)})
+                      </span>
+                    )}
+                    {pendingVerificationPaid > 0 && (
+                      <span className="text-[10px] bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 font-semibold px-1.5 py-0.5 rounded">
+                        Pending Settlement ({formatCurrency(pendingVerificationPaid)})
+                      </span>
+                    )}
+                    {isDelivered && remainingBalance > 0 && !isPaid && (
+                      <span className="text-[10px] bg-surface-100 dark:bg-surface-700 text-surface-600 dark:text-surface-300 font-medium px-1.5 py-0.5 rounded">
+                        Unpaid: {formatCurrency(remainingBalance)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-semibold uppercase tracking-wider text-surface-400 mb-1">Assigned Worker</label>
+                    <select
+                      value={d.worker_id || ''}
+                      disabled={!canComplete}
+                      onChange={(e) => workerMut.mutate({ id: d.id, workerId: e.target.value || null })}
+                      className="w-full h-9 text-xs border border-surface-200 dark:border-surface-600 rounded-lg px-2.5 bg-surface-50 dark:bg-surface-700 text-surface-800 dark:text-surface-200 focus:outline-none focus:ring-1 focus:ring-primary-500 cursor-pointer disabled:opacity-60"
+                    >
+                      <option value="">Unassigned</option>
+                      {workers.filter(w => w.status === 'active').map(w => (
+                        <option key={w.id} value={w.id}>{w.name}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-surface-100 dark:border-surface-700">
+                    {d.status === 'pending' && (
+                      <Button size="sm" variant="outline" icon={<Truck className="h-3.5 w-3.5" />} onClick={() => statusMut.mutate({ id: d.id, status: 'out_for_delivery' })}>
+                        Dispatch
+                      </Button>
+                    )}
+                    {canComplete && (
+                      <Button size="sm" variant="primary" icon={<CheckCircle2 className="h-3.5 w-3.5" />} onClick={() => setCompletingDelivery(d)}>
+                        Complete Delivery
+                      </Button>
+                    )}
+                    {isDelivered && remainingBalance > 0 && !d.is_explicit_credit && (
+                      <Button size="sm" variant="outline" icon={<Clock className="h-3.5 w-3.5 text-amber-600" />} loading={creditMut.isPending} onClick={() => creditMut.mutate(d)}>
+                        Mark Credit
+                      </Button>
+                    )}
+                    {isDelivered && (
+                      <Button size="sm" variant="secondary" icon={<DollarSign className="h-3.5 w-3.5 text-emerald-600" />} onClick={() => navigate(`/admin/payments?delivery_id=${d.id}&party_id=${d.party_id}&amount=${remainingBalance > 0 ? remainingBalance : delAmount}`)}>
+                        {remainingBalance > 0 ? 'Collect Payment' : 'Payments'}
+                      </Button>
+                    )}
+                    {!canComplete && (
+                      <Button size="sm" variant="outline" icon={<RotateCcw className="h-3.5 w-3.5 text-rose-600" />} onClick={() => { setResetReason(''); setResettingDelivery(d); }}>
+                        Reset Delivery
+                      </Button>
+                    )}
+                    {canComplete && (
+                      <Button size="sm" variant="danger" icon={<Trash2 className="h-3.5 w-3.5" />} onClick={() => { if (window.confirm('Remove this pending delivery from route?')) deleteMut.mutate(d.id); }}>
+                        Remove
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Desktop / Tablet Table */}
+          <div className="hidden md:block bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl overflow-x-auto">
+            <table className="dt-table">
             <thead>
               <tr>
                 <th>Customer / Party</th>
@@ -352,6 +499,7 @@ export function DeliveriesPage() {
             </tbody>
           </table>
         </div>
+        </>
       )}
 
       {completingDelivery && (
