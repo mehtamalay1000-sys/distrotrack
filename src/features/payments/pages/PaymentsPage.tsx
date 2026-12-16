@@ -35,7 +35,13 @@ export function PaymentsPage() {
   const qc = useQueryClient();
   const [search, setSearch] = useState('');
   const [selectedRouteId, setSelectedRouteId] = useState<string>('all');
-  const [statusTab, setStatusTab] = useState<'all' | 'paid' | 'pending_cash' | 'pending_upi' | 'remaining'>('all');
+  const [statusTab, setStatusTab] = useState<'all' | 'paid' | 'cheques' | 'remaining'>('all');
+  const [pendingReviewFilter, setPendingReviewFilter] = useState<'all' | 'pending_cash' | 'pending_upi'>('all');
+  const [chequeStatusFilter, setChequeStatusFilter] = useState<'pending' | 'cleared' | 'bounced' | 'historical_cancelled' | 'all'>('pending');
+  const [chequeStartDate, setChequeStartDate] = useState('');
+  const [chequeEndDate, setChequeEndDate] = useState('');
+  const [chequeActionTarget, setChequeActionTarget] = useState<{ payment: Payment; status: 'cleared' | 'bounced' } | null>(null);
+  const [chequeActionReason, setChequeActionReason] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [submitIdempotencyKey, setSubmitIdempotencyKey] = useState<string>(() =>
     typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `pmt-${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -210,6 +216,8 @@ export function PaymentsPage() {
     onSuccess: (_, variables) => {
       invalidateAllFinancialQueries();
       toast.success(`Cheque marked as ${variables.status.toUpperCase()}`);
+      setChequeActionTarget(null);
+      setChequeActionReason('');
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -389,26 +397,71 @@ export function PaymentsPage() {
   const pendingUpiCount = routeFiltered.filter((p) => isUpiPendingVerif(p)).length;
   const pendingCashCount = routeFiltered.filter((p) => isCashPendingApproval(p)).length;
 
-  // ── 3. Apply Tab & Search Filters for Table ──────────────────────────
-  const finalFiltered = routeFiltered.filter((p) => {
-    if (hideReversed && (p.status === 'reversed' || p.status === 'rejected' || p.status === 'cancelled')) return false;
-
-    if (statusTab === 'paid' && !isRealizedPayment(p)) return false;
-    if (statusTab === 'pending_cash' && !isCashPendingApproval(p)) return false;
-    if (statusTab === 'pending_upi' && !isUpiPendingVerif(p)) return false;
-    if (statusTab === 'remaining' && p.payment_mode !== 'credit' && !p.is_pending_credit) return false;
-
-    const pt = p.party || parties.find((x) => x.id === p.party_id || x.code === p.party_id);
-    const matchesSearch =
-      (pt?.name ?? '').toLowerCase().includes(search.toLowerCase()) ||
-      (p.reference_number ?? '').toLowerCase().includes(search.toLowerCase()) ||
-      (p.cheque_number ?? '').toLowerCase().includes(search.toLowerCase()) ||
-      ((p as any).invoice_number ?? '').toLowerCase().includes(search.toLowerCase()) ||
-      (p.invoice?.invoice_number ?? '').toLowerCase().includes(search.toLowerCase()) ||
-      (pt?.code ?? '').toLowerCase().includes(search.toLowerCase());
-
-    return matchesSearch;
+  // Cheque Management metrics (across selected route + optional date range)
+  const routeCheques = routeFiltered.filter((p) => p.payment_mode === 'cheque');
+  const dateFilteredCheques = routeCheques.filter((p) => {
+    const effDate = (p.cheque_date || p.payment_date || '').slice(0, 10);
+    if (chequeStartDate && effDate && effDate < chequeStartDate) return false;
+    if (chequeEndDate && effDate && effDate > chequeEndDate) return false;
+    return true;
   });
+  const pendingChequesList = dateFilteredCheques.filter((p) => p.status === 'pending');
+  const clearedChequesList = dateFilteredCheques.filter((p) => p.status === 'cleared');
+  const bouncedChequesList = dateFilteredCheques.filter((p) => p.status === 'bounced');
+  const pendingChequesTotal = pendingChequesList.reduce((acc, p) => acc + Number(p.amount || 0), 0);
+  const clearedChequesTotal = clearedChequesList.reduce((acc, p) => acc + Number(p.amount || 0), 0);
+  const bouncedChequesTotal = bouncedChequesList.reduce((acc, p) => acc + Number(p.amount || 0), 0);
+
+  // ── 3. Apply Tab & Search Filters for Table ──────────────────────────
+  const finalFiltered = routeFiltered
+    .filter((p) => {
+      if (statusTab === 'cheques') {
+        if (p.payment_mode !== 'cheque') return false;
+        if (chequeStatusFilter === 'pending' && p.status !== 'pending') return false;
+        if (chequeStatusFilter === 'cleared' && p.status !== 'cleared') return false;
+        if (chequeStatusFilter === 'bounced' && p.status !== 'bounced') return false;
+        if (
+          chequeStatusFilter === 'historical_cancelled' &&
+          !['reversed', 'cancelled', 'rejected'].includes(p.status)
+        ) {
+          return false;
+        }
+        const effDate = (p.cheque_date || p.payment_date || '').slice(0, 10);
+        if (chequeStartDate && effDate && effDate < chequeStartDate) return false;
+        if (chequeEndDate && effDate && effDate > chequeEndDate) return false;
+      } else {
+        if (hideReversed && (p.status === 'reversed' || p.status === 'rejected' || p.status === 'cancelled')) return false;
+        if (statusTab === 'paid' && !isRealizedPayment(p)) return false;
+        if (statusTab === 'remaining' && p.payment_mode !== 'credit' && !p.is_pending_credit) return false;
+        if (statusTab === 'all') {
+          if (pendingReviewFilter === 'pending_cash' && !isCashPendingApproval(p)) return false;
+          if (pendingReviewFilter === 'pending_upi' && !isUpiPendingVerif(p)) return false;
+        }
+      }
+
+      const pt = p.party || parties.find((x) => x.id === p.party_id || x.code === p.party_id);
+      const q = search.toLowerCase();
+      const matchesSearch =
+        !q ||
+        (pt?.name ?? '').toLowerCase().includes(q) ||
+        (p.reference_number ?? '').toLowerCase().includes(q) ||
+        (p.cheque_number ?? '').toLowerCase().includes(q) ||
+        (p.cheque_bank ?? '').toLowerCase().includes(q) ||
+        ((p as any).invoice_number ?? '').toLowerCase().includes(q) ||
+        (p.invoice?.invoice_number ?? '').toLowerCase().includes(q) ||
+        (pt?.code ?? '').toLowerCase().includes(q);
+
+      return matchesSearch;
+    })
+    .sort((a, b) => {
+      if (statusTab === 'cheques' && chequeStatusFilter === 'pending') {
+        const da = (a.cheque_date || a.payment_date || a.created_at || '').slice(0, 10);
+        const db = (b.cheque_date || b.payment_date || b.created_at || '').slice(0, 10);
+        if (da !== db) return da.localeCompare(db);
+        return (a.created_at || '').localeCompare(b.created_at || '');
+      }
+      return 0;
+    });
 
   const selectedRouteName =
     selectedRouteId === 'all'
@@ -552,9 +605,12 @@ export function PaymentsPage() {
         {/* Payment Status Tabs */}
         <div className="inline-flex flex-wrap p-1 rounded-xl bg-surface-200/70 dark:bg-surface-800 border border-surface-300/60 dark:border-surface-700 text-xs font-bold gap-0.5">
           <button
-            onClick={() => setStatusTab('all')}
+            onClick={() => {
+              setStatusTab('all');
+              setPendingReviewFilter('all');
+            }}
             className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer ${
-              statusTab === 'all'
+              statusTab === 'all' && pendingReviewFilter === 'all'
                 ? 'bg-white dark:bg-surface-700 text-surface-900 dark:text-white shadow-xs'
                 : 'text-surface-600 dark:text-surface-400 hover:text-surface-900'
             }`}
@@ -562,7 +618,10 @@ export function PaymentsPage() {
             All ({routeFiltered.length})
           </button>
           <button
-            onClick={() => setStatusTab('paid')}
+            onClick={() => {
+              setStatusTab('paid');
+              setPendingReviewFilter('all');
+            }}
             className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer ${
               statusTab === 'paid'
                 ? 'bg-emerald-600 text-white shadow-xs'
@@ -572,27 +631,24 @@ export function PaymentsPage() {
             Realized ({routeFiltered.filter((p) => isRealizedPayment(p)).length})
           </button>
           <button
-            onClick={() => setStatusTab('pending_cash')}
+            onClick={() => {
+              setStatusTab('cheques');
+              setChequeStatusFilter('pending');
+              setPendingReviewFilter('all');
+            }}
             className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer ${
-              statusTab === 'pending_cash'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-surface-600 dark:text-surface-400 hover:text-indigo-600'
+              statusTab === 'cheques'
+                ? 'bg-purple-600 text-white shadow-xs'
+                : 'text-surface-600 dark:text-surface-400 hover:text-purple-600'
             }`}
           >
-            Pending Cash ({pendingCashCount})
+            Cheque Payments ({pendingChequesList.length > 0 ? `${pendingChequesList.length} pending` : routeCheques.length})
           </button>
           <button
-            onClick={() => setStatusTab('pending_upi')}
-            className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer ${
-              statusTab === 'pending_upi'
-                ? 'bg-orange-600 text-white shadow-xs'
-                : 'text-surface-600 dark:text-surface-400 hover:text-orange-600'
-            }`}
-          >
-            Pending UPI ({pendingUpiCount})
-          </button>
-          <button
-            onClick={() => setStatusTab('remaining')}
+            onClick={() => {
+              setStatusTab('remaining');
+              setPendingReviewFilter('all');
+            }}
             className={`px-3.5 py-2 rounded-lg transition-all cursor-pointer ${
               statusTab === 'remaining'
                 ? 'bg-amber-600 text-white shadow-xs'
@@ -605,7 +661,7 @@ export function PaymentsPage() {
 
         {/* Filters & Search */}
         <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full lg:w-auto">
-          {pendingCashCount > 0 && (
+          {pendingCashCount > 0 && statusTab !== 'cheques' && (
             <Button
               size="sm"
               variant="secondary"
@@ -644,6 +700,202 @@ export function PaymentsPage() {
           </div>
         </div>
       </div>
+
+      {/* ── PENDING CASH & UPI REVIEW ALERTS (preserved access) ──────── */}
+      {(pendingCashCount > 0 || pendingUpiCount > 0) && statusTab !== 'cheques' && (
+        <div className="bg-amber-50/80 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800/50 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300 font-semibold">
+            <AlertCircle className="h-4 w-4 flex-shrink-0" />
+            <span>Pending Admin Review:</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {pendingCashCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusTab('all');
+                  setPendingReviewFilter(pendingReviewFilter === 'pending_cash' ? 'all' : 'pending_cash');
+                }}
+                className={`px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                  statusTab === 'all' && pendingReviewFilter === 'pending_cash'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-indigo-100 dark:bg-indigo-950 text-indigo-800 dark:text-indigo-300 hover:bg-indigo-200'
+                }`}
+              >
+                Pending Cash ({pendingCashCount})
+              </button>
+            )}
+            {pendingUpiCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusTab('all');
+                  setPendingReviewFilter(pendingReviewFilter === 'pending_upi' ? 'all' : 'pending_upi');
+                }}
+                className={`px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                  statusTab === 'all' && pendingReviewFilter === 'pending_upi'
+                    ? 'bg-orange-600 text-white'
+                    : 'bg-orange-100 dark:bg-orange-950 text-orange-800 dark:text-orange-300 hover:bg-orange-200'
+                }`}
+              >
+                Pending UPI ({pendingUpiCount})
+              </button>
+            )}
+            {pendingReviewFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setPendingReviewFilter('all')}
+                className="px-2 py-1 rounded-lg text-surface-600 dark:text-surface-300 hover:underline cursor-pointer"
+              >
+                Clear filter
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ── CHEQUE MANAGEMENT SUMMARY CARDS & FILTERS ────────────────── */}
+      {statusTab === 'cheques' && (
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <button
+              type="button"
+              onClick={() => setChequeStatusFilter('pending')}
+              className={`text-left rounded-2xl p-3.5 border transition-all cursor-pointer ${
+                chequeStatusFilter === 'pending'
+                  ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-400 dark:border-amber-700 ring-2 ring-amber-400/30'
+                  : 'bg-white dark:bg-surface-800 border-surface-200 dark:border-surface-700 hover:border-amber-300'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+                  Pending Cheques
+                </span>
+                <span className="text-xs font-extrabold px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300">
+                  {pendingChequesList.length}
+                </span>
+              </div>
+              <div className="text-xl font-black text-amber-700 dark:text-amber-300 mt-1 tabular-nums">
+                {formatCurrency(pendingChequesTotal)}
+              </div>
+              <div className="text-[10px] text-amber-600/80 dark:text-amber-400/80 mt-0.5">
+                Sorted oldest first • Awaiting clearance
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setChequeStatusFilter('cleared')}
+              className={`text-left rounded-2xl p-3.5 border transition-all cursor-pointer ${
+                chequeStatusFilter === 'cleared'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-400 dark:border-emerald-700 ring-2 ring-emerald-400/30'
+                  : 'bg-white dark:bg-surface-800 border-surface-200 dark:border-surface-700 hover:border-emerald-300'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
+                  Cleared Cheques
+                </span>
+                <span className="text-xs font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300">
+                  {clearedChequesList.length}
+                </span>
+              </div>
+              <div className="text-xl font-black text-emerald-700 dark:text-emerald-300 mt-1 tabular-nums">
+                {formatCurrency(clearedChequesTotal)}
+              </div>
+              <div className="text-[10px] text-emerald-600/80 dark:text-emerald-400/80 mt-0.5">
+                Realized bank settlements
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setChequeStatusFilter('bounced')}
+              className={`text-left rounded-2xl p-3.5 border transition-all cursor-pointer ${
+                chequeStatusFilter === 'bounced'
+                  ? 'bg-rose-50 dark:bg-rose-950/30 border-rose-400 dark:border-rose-700 ring-2 ring-rose-400/30'
+                  : 'bg-white dark:bg-surface-800 border-surface-200 dark:border-surface-700 hover:border-rose-300'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-rose-700 dark:text-rose-300">
+                  Bounced Cheques
+                </span>
+                <span className="text-xs font-extrabold px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-300">
+                  {bouncedChequesList.length}
+                </span>
+              </div>
+              <div className="text-xl font-black text-rose-700 dark:text-rose-300 mt-1 tabular-nums">
+                {formatCurrency(bouncedChequesTotal)}
+              </div>
+              <div className="text-[10px] text-rose-600/80 dark:text-rose-400/80 mt-0.5">
+                Dishonoured / balance restored
+              </div>
+            </button>
+          </div>
+
+          {/* Cheque Status & Date Range Filters */}
+          <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'pending', label: 'Pending' },
+                  { id: 'cleared', label: 'Cleared' },
+                  { id: 'bounced', label: 'Bounced' },
+                  { id: 'historical_cancelled', label: 'Cancelled / Reversed' },
+                  { id: 'all', label: 'All Cheques' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setChequeStatusFilter(opt.id)}
+                  className={`px-2.5 py-1.5 rounded-lg font-bold transition-colors cursor-pointer ${
+                    chequeStatusFilter === opt.id
+                      ? 'bg-purple-600 text-white'
+                      : 'bg-surface-100 dark:bg-surface-700 text-surface-600 dark:text-surface-300 hover:bg-surface-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 sm:flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-surface-500 font-medium">From</span>
+                <input
+                  type="date"
+                  value={chequeStartDate}
+                  onChange={(e) => setChequeStartDate(e.target.value)}
+                  className="w-full sm:w-auto h-8 px-2 rounded-lg border border-surface-300 dark:border-surface-600 bg-surface-50 dark:bg-surface-900 text-surface-900 dark:text-white"
+                />
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-surface-500 font-medium">To</span>
+                <input
+                  type="date"
+                  value={chequeEndDate}
+                  onChange={(e) => setChequeEndDate(e.target.value)}
+                  className="w-full sm:w-auto h-8 px-2 rounded-lg border border-surface-300 dark:border-surface-600 bg-surface-50 dark:bg-surface-900 text-surface-900 dark:text-white"
+                />
+              </div>
+              {(chequeStartDate || chequeEndDate) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChequeStartDate('');
+                    setChequeEndDate('');
+                  }}
+                  className="col-span-2 sm:col-span-1 text-primary-600 dark:text-primary-400 font-semibold hover:underline cursor-pointer"
+                >
+                  Clear dates
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── PAYMENTS TABLE ──────────────────────────────────────────────── */}
       {finalFiltered.length === 0 ? (
@@ -748,19 +1000,26 @@ export function PaymentsPage() {
                     )}
                   </div>
 
-                  {(p.payment_mode === 'upi' || p.payment_mode === 'cheque' || p.notes) && (
-                    <div className="text-xs text-surface-600 dark:text-surface-400 break-words">
+                  {(p.payment_mode === 'upi' || p.payment_mode === 'cheque' || p.notes || p.invoice?.invoice_number || (p as any).invoice_number) && (
+                    <div className="text-xs text-surface-600 dark:text-surface-400 break-words space-y-0.5">
                       {p.payment_mode === 'upi' && (
-                        <span className="font-mono font-medium text-blue-600 dark:text-blue-400">
+                        <div className="font-mono font-medium text-blue-600 dark:text-blue-400">
                           {p.reference_number ? `UPI Ref: ${p.reference_number}` : p.notes}
-                        </span>
+                        </div>
                       )}
                       {p.payment_mode === 'cheque' && (
-                        <span className="font-semibold text-purple-600 dark:text-purple-400">
-                          #{p.cheque_number} ({p.cheque_bank || 'Bank'}){p.cheque_date ? ` • ${formatDate(p.cheque_date)}` : ''}
-                        </span>
+                        <div className="font-semibold text-purple-600 dark:text-purple-400">
+                          #{p.cheque_number || '—'} • {p.cheque_bank || 'Bank'} • {formatDate(p.cheque_date || p.payment_date)}
+                        </div>
                       )}
-                      {p.payment_mode !== 'upi' && p.payment_mode !== 'cheque' && p.notes}
+                      {(p.invoice?.invoice_number || (p as any).invoice_number) && (
+                        <div className="font-mono text-[11px] text-surface-500">
+                          Invoice: {p.invoice?.invoice_number || (p as any).invoice_number}
+                        </div>
+                      )}
+                      {p.payment_mode !== 'upi' && p.payment_mode !== 'cheque' && p.notes && (
+                        <div>{p.notes}</div>
+                      )}
                     </div>
                   )}
 
@@ -853,14 +1112,20 @@ export function PaymentsPage() {
                     {isChequePending && (
                       <>
                         <button
-                          onClick={() => chequeStatusMut.mutate({ paymentId: p.id, status: 'cleared' })}
+                          onClick={() => {
+                            setChequeActionReason('');
+                            setChequeActionTarget({ payment: p, status: 'cleared' });
+                          }}
                           disabled={chequeStatusMut.isPending}
                           className="px-2.5 py-1.5 rounded-lg bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 text-xs font-bold flex items-center gap-1 cursor-pointer"
                         >
                           <Check className="h-3.5 w-3.5" /> Clear
                         </button>
                         <button
-                          onClick={() => chequeStatusMut.mutate({ paymentId: p.id, status: 'bounced' })}
+                          onClick={() => {
+                            setChequeActionReason('');
+                            setChequeActionTarget({ payment: p, status: 'bounced' });
+                          }}
                           disabled={chequeStatusMut.isPending}
                           className="px-2.5 py-1.5 rounded-lg bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 text-xs font-bold flex items-center gap-1 cursor-pointer"
                         >
@@ -980,12 +1245,16 @@ export function PaymentsPage() {
                       )}
                       {p.payment_mode === 'cheque' && (
                         <div className="font-semibold text-purple-600 dark:text-purple-400">
-                          #{p.cheque_number} ({p.cheque_bank || 'Bank'})
-                          {p.cheque_date ? ` • ${formatDate(p.cheque_date)}` : ''}
+                          #{p.cheque_number || '—'} ({p.cheque_bank || 'Bank'}) • {formatDate(p.cheque_date || p.payment_date)}
                         </div>
                       )}
                       {p.payment_mode !== 'upi' && p.payment_mode !== 'cheque' && (
                         <div>{p.notes || '—'}</div>
+                      )}
+                      {(p.invoice?.invoice_number || (p as any).invoice_number) && (
+                        <div className="font-mono text-[10px] text-surface-400 mt-0.5">
+                          Inv: {p.invoice?.invoice_number || (p as any).invoice_number}
+                        </div>
                       )}
                     </td>
                     <td className="text-xs text-surface-600 dark:text-surface-400 font-medium">
@@ -1115,9 +1384,10 @@ export function PaymentsPage() {
                         {isChequePending && (
                           <>
                             <button
-                              onClick={() =>
-                                chequeStatusMut.mutate({ paymentId: p.id, status: 'cleared' })
-                              }
+                              onClick={() => {
+                                setChequeActionReason('');
+                                setChequeActionTarget({ payment: p, status: 'cleared' });
+                              }}
                               disabled={chequeStatusMut.isPending}
                               className="px-2 py-1 rounded bg-emerald-100 hover:bg-emerald-200 text-emerald-800 dark:bg-emerald-950 dark:hover:bg-emerald-900 dark:text-emerald-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
                               title="Mark Cheque Cleared"
@@ -1125,9 +1395,10 @@ export function PaymentsPage() {
                               <Check className="h-3 w-3" /> Clear
                             </button>
                             <button
-                              onClick={() =>
-                                chequeStatusMut.mutate({ paymentId: p.id, status: 'bounced' })
-                              }
+                              onClick={() => {
+                                setChequeActionReason('');
+                                setChequeActionTarget({ payment: p, status: 'bounced' });
+                              }}
                               disabled={chequeStatusMut.isPending}
                               className="px-2 py-1 rounded bg-rose-100 hover:bg-rose-200 text-rose-800 dark:bg-rose-950 dark:hover:bg-rose-900 dark:text-rose-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
                               title="Mark Cheque Bounced"
@@ -1617,6 +1888,108 @@ export function PaymentsPage() {
                 value={deleteReason}
                 onChange={(e) => setDeleteReason(e.target.value)}
                 className="w-full p-2.5 text-xs rounded-xl border border-surface-300 dark:border-surface-600 bg-white dark:bg-surface-800 text-surface-900 dark:text-white outline-none focus:ring-2 focus:ring-rose-500/30"
+              />
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* ── CHEQUE CLEAR / BOUNCE CONFIRMATION MODAL ─────────────────── */}
+      <Modal
+        open={!!chequeActionTarget}
+        onClose={() => {
+          if (!chequeStatusMut.isPending) {
+            setChequeActionTarget(null);
+            setChequeActionReason('');
+          }
+        }}
+        title={
+          chequeActionTarget?.status === 'cleared'
+            ? 'Confirm Cheque Clearance'
+            : 'Confirm Cheque Bounce'
+        }
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              disabled={chequeStatusMut.isPending}
+              onClick={() => {
+                setChequeActionTarget(null);
+                setChequeActionReason('');
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant={chequeActionTarget?.status === 'cleared' ? 'primary' : 'danger'}
+              loading={chequeStatusMut.isPending}
+              onClick={() => {
+                if (!chequeActionTarget) return;
+                if (chequeActionTarget.status === 'bounced' && !chequeActionReason.trim()) {
+                  toast.error('Please enter a reason for cheque bounce.');
+                  return;
+                }
+                chequeStatusMut.mutate({
+                  paymentId: chequeActionTarget.payment.id,
+                  status: chequeActionTarget.status,
+                  notes: chequeActionReason.trim() || undefined,
+                });
+              }}
+            >
+              {chequeActionTarget?.status === 'cleared' ? 'Confirm Cleared' : 'Confirm Bounced'}
+            </Button>
+          </>
+        }
+      >
+        {chequeActionTarget && (
+          <div className="space-y-3 text-xs">
+            <div className="p-3 rounded-xl bg-surface-50 dark:bg-surface-900 border border-surface-200 dark:border-surface-700 grid grid-cols-2 gap-2">
+              <div>
+                <span className="text-[10px] text-surface-400 uppercase font-semibold">Party</span>
+                <div className="font-bold text-surface-900 dark:text-white">
+                  {chequeActionTarget.payment.party?.name ||
+                    parties.find((p) => p.id === chequeActionTarget.payment.party_id)?.name ||
+                    'Customer'}
+                </div>
+              </div>
+              <div>
+                <span className="text-[10px] text-surface-400 uppercase font-semibold">Amount</span>
+                <div className="font-black text-surface-900 dark:text-white">
+                  {formatCurrency(chequeActionTarget.payment.amount)}
+                </div>
+              </div>
+              <div>
+                <span className="text-[10px] text-surface-400 uppercase font-semibold">Cheque # &amp; Bank</span>
+                <div className="font-semibold text-purple-600 dark:text-purple-400">
+                  #{chequeActionTarget.payment.cheque_number || '—'} ({chequeActionTarget.payment.cheque_bank || 'Bank'})
+                </div>
+              </div>
+              <div>
+                <span className="text-[10px] text-surface-400 uppercase font-semibold">Cheque Date / Invoice</span>
+                <div className="font-medium text-surface-700 dark:text-surface-300">
+                  {formatDate(chequeActionTarget.payment.cheque_date || chequeActionTarget.payment.payment_date)}
+                  {(chequeActionTarget.payment.invoice?.invoice_number || (chequeActionTarget.payment as any).invoice_number) &&
+                    ` • ${chequeActionTarget.payment.invoice?.invoice_number || (chequeActionTarget.payment as any).invoice_number}`}
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-xs font-bold text-surface-700 dark:text-surface-300">
+                {chequeActionTarget.status === 'bounced'
+                  ? 'Bounce Reason *'
+                  : 'Clearance Note (Optional)'}
+              </label>
+              <input
+                type="text"
+                placeholder={
+                  chequeActionTarget.status === 'bounced'
+                    ? 'e.g. Insufficient funds, signature mismatch...'
+                    : 'e.g. Credited in HDFC statement'
+                }
+                value={chequeActionReason}
+                onChange={(e) => setChequeActionReason(e.target.value)}
+                className="w-full p-2.5 text-xs rounded-xl border border-surface-300 dark:border-surface-600 bg-white dark:bg-surface-800 text-surface-900 dark:text-white outline-none focus:ring-2 focus:ring-purple-500/30"
               />
             </div>
           </div>
