@@ -15,6 +15,7 @@ import { getWorkerTodayRoute, getWorkerPerformanceMetrics } from '../services/wo
 import { fetchPendingCreditPayments, recordPartyPayment } from '@/features/payments/services/paymentService';
 import { addNotification } from '@/features/notifications/services/notificationService';
 import { QK } from '@/lib/queryKeys';
+import { isArchivedPicklistNumber } from '@/features/picklists/services/picklistService';
 
 async function getWorkerRecentPicklists(workerId: string): Promise<Picklist[]> {
   try {
@@ -23,10 +24,11 @@ async function getWorkerRecentPicklists(workerId: string): Promise<Picklist[]> {
       .select('*, route:routes(*)')
       .eq('worker_id', workerId)
       .eq('status', 'completed')
+      .not('picklist_number', 'like', '%\\_\\_ARCH\\_%')
       .order('completed_at', { ascending: false })
       .limit(5);
     if (error || !data) return [];
-    return data as Picklist[];
+    return (data as Picklist[]).filter((pl) => !isArchivedPicklistNumber(pl.picklist_number));
   } catch {
     return [];
   }

@@ -2,18 +2,29 @@ import { supabase, isMockMode } from '@/lib/supabase';
 import { mockStore } from '@/lib/mockStore';
 import type { Picklist, PicklistItem, PicklistDeletePreview, PicklistDeleteResult } from '@/lib/database.types';
 
+const ARCHIVED_SUFFIX_RE = /__ARCH_\d{14}$/;
+
+export function isArchivedPicklistNumber(value?: string | null): boolean {
+  return typeof value === 'string' && ARCHIVED_SUFFIX_RE.test(value);
+}
+
 export async function getPicklists(): Promise<Picklist[]> {
   try {
     const { data, error } = await supabase
       .from('picklists')
       .select('*, route:routes(id, name, code), worker:workers!picklists_worker_id_fkey(id, name)')
+      .not('picklist_number', 'like', '%\\_\\_ARCH\\_%')
       .order('created_at', { ascending: false });
     if (error || !data) {
-      return isMockMode() ? mockStore.getPicklists() : [];
+      return isMockMode()
+        ? mockStore.getPicklists().filter((pl) => !isArchivedPicklistNumber(pl.picklist_number))
+        : [];
     }
-    return data as Picklist[];
+    return (data as Picklist[]).filter((pl) => !isArchivedPicklistNumber(pl.picklist_number));
   } catch {
-    return isMockMode() ? mockStore.getPicklists() : [];
+    return isMockMode()
+      ? mockStore.getPicklists().filter((pl) => !isArchivedPicklistNumber(pl.picklist_number))
+      : [];
   }
 }
 

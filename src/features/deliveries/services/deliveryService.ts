@@ -1,4 +1,5 @@
 import { supabase, isMockMode } from '@/lib/supabase';
+import { isArchivedPicklistNumber } from '@/features/picklists/services/picklistService';
 import { mockStore } from '@/lib/mockStore';
 import type { Delivery, DeliveryItem, PaymentMode } from '@/lib/database.types';
 
@@ -46,8 +47,15 @@ export async function getDeliveries(): Promise<Delivery[]> {
   if (!data) return [];
 
   // Defense-in-depth: Deduplicate by canonical identity (invoice_id, or picklist_id + party_id)
+  // and exclude deliveries belonging to __ARCH_<timestamp> archived reset sessions.
   const seen = new Map<string, Delivery>();
   for (const d of (data as Delivery[])) {
+    if (
+      isArchivedPicklistNumber(d.picklist?.picklist_number) ||
+      isArchivedPicklistNumber(d.invoice?.invoice_number)
+    ) {
+      continue;
+    }
     const key = d.invoice_id
       ? `inv:${d.invoice_id}`
       : (d.picklist_id && d.party_id)

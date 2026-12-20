@@ -1,4 +1,5 @@
 import { supabase, isMockMode } from '@/lib/supabase';
+import { isArchivedPicklistNumber } from '@/features/picklists/services/picklistService';
 import { mockStore } from '@/lib/mockStore';
 import type { Picklist, Delivery, PaymentMode, PicklistItem, RouteStockCheck, RouteReturnItemInput } from '@/lib/database.types';
 import { addNotification } from '@/features/notifications/services/notificationService';
@@ -45,12 +46,14 @@ export async function getWorkerTodayRoute(workerId: string, workerName?: string)
       .select('*, route:routes(*), worker:workers!picklists_worker_id_fkey(*)')
       .in('worker_id', idList)
       .in('status', ['assigned', 'in_progress', 'confirmed', 'draft'])
+      .not('picklist_number', 'like', '%\\_\\_ARCH\\_%')
       .order('created_at', { ascending: false })
       .limit(5);
 
-    if (directData && directData.length > 0) {
-      const inProgress = directData.find((p) => p.status === 'in_progress');
-      return (inProgress || directData[0]) as Picklist;
+    const activeDirect = (directData ?? []).filter((p) => !isArchivedPicklistNumber(p.picklist_number));
+    if (activeDirect.length > 0) {
+      const inProgress = activeDirect.find((p) => p.status === 'in_progress');
+      return (inProgress || activeDirect[0]) as Picklist;
     }
 
     // 2. Check picklists where the route is assigned to worker
@@ -66,12 +69,14 @@ export async function getWorkerTodayRoute(workerId: string, workerName?: string)
         .select('*, route:routes(*), worker:workers!picklists_worker_id_fkey(*)')
         .in('route_id', routeIds)
         .in('status', ['assigned', 'in_progress', 'confirmed', 'draft'])
+        .not('picklist_number', 'like', '%\\_\\_ARCH\\_%')
         .order('created_at', { ascending: false })
         .limit(5);
 
-      if (picklistData && picklistData.length > 0) {
-        const inProgress = picklistData.find((p) => p.status === 'in_progress');
-        return (inProgress || picklistData[0]) as Picklist;
+      const activeRoutePl = (picklistData ?? []).filter((p) => !isArchivedPicklistNumber(p.picklist_number));
+      if (activeRoutePl.length > 0) {
+        const inProgress = activeRoutePl.find((p) => p.status === 'in_progress');
+        return (inProgress || activeRoutePl[0]) as Picklist;
       }
     }
 
