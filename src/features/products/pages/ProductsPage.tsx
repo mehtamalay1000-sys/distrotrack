@@ -48,7 +48,35 @@ export function ProductsPage({ defaultTab }: ProductsPageProps) {
     (profile?.role as any) === 'admin';
 
   const [clearInventoryModalOpen, setClearInventoryModalOpen] = useState(false);
+  const [moreActionsOpen, setMoreActionsOpen] = useState(false);
+  const [dangerMenuOpen, setDangerMenuOpen] = useState(false);
+  const moreActionsRef = useRef<HTMLDivElement>(null);
+  const dangerMenuRef = useRef<HTMLDivElement>(null);
+  const historicalFileInputRef = useRef<HTMLInputElement>(null);
   const [searchParams, setSearchParams] = useSearchParams();
+
+  useEffect(() => {
+    function handleOutsideClick(e: MouseEvent) {
+      if (moreActionsRef.current && !moreActionsRef.current.contains(e.target as Node)) {
+        setMoreActionsOpen(false);
+      }
+      if (dangerMenuRef.current && !dangerMenuRef.current.contains(e.target as Node)) {
+        setDangerMenuOpen(false);
+      }
+    }
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setMoreActionsOpen(false);
+        setDangerMenuOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
 
   // URL tab coordination
   const paramTab = searchParams.get('tab') as 'catalog' | 'inventory' | 'monthly' | 'route_history' | null;
@@ -375,35 +403,6 @@ export function ProductsPage({ defaultTab }: ProductsPageProps) {
         );
     }
   };
-
-  const [moreActionsOpen, setMoreActionsOpen] = useState(false);
-  const [dangerMenuOpen, setDangerMenuOpen] = useState(false);
-  const moreActionsRef = useRef<HTMLDivElement>(null);
-  const dangerMenuRef = useRef<HTMLDivElement>(null);
-  const historicalFileInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    function handleOutsideClick(e: MouseEvent) {
-      if (moreActionsRef.current && !moreActionsRef.current.contains(e.target as Node)) {
-        setMoreActionsOpen(false);
-      }
-      if (dangerMenuRef.current && !dangerMenuRef.current.contains(e.target as Node)) {
-        setDangerMenuOpen(false);
-      }
-    }
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') {
-        setMoreActionsOpen(false);
-        setDangerMenuOpen(false);
-      }
-    }
-    document.addEventListener('mousedown', handleOutsideClick);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handleOutsideClick);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, []);
 
   return (
     <div className="space-y-5 max-w-full overflow-x-clip">
