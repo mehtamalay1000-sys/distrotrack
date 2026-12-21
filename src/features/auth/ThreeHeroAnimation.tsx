@@ -1,6 +1,22 @@
-import { useState, useEffect, useRef } from 'react';
+import { Component, useState, useEffect, useRef, type ReactNode } from 'react';
 import { ArrowRight, Truck, BarChart3, MapPin, Package, ShieldCheck } from 'lucide-react';
-import { ThreeHeroCanvas } from './components/ThreeHeroCanvas';
+import { ThreeHeroCanvas, StaticHeroFallback } from './components/ThreeHeroCanvas';
+
+class HeroCanvasErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
+  state = { hasError: false };
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  componentDidCatch() {
+    // Decorative 3D canvas failure must never block authentication
+  }
+  render() {
+    if (this.state.hasError) {
+      return <StaticHeroFallback />;
+    }
+    return this.props.children;
+  }
+}
 
 interface ThreeHeroAnimationProps {
   onEnter: () => void;
@@ -65,7 +81,9 @@ export function ThreeHeroAnimation({ onEnter }: ThreeHeroAnimationProps) {
       }}
     >
       {/* 3D Constellation & Route Network Background */}
-      <ThreeHeroCanvas />
+      <HeroCanvasErrorBoundary>
+        <ThreeHeroCanvas />
+      </HeroCanvasErrorBoundary>
 
       {/* Subtle Atmospheric Depth Glows */}
       <div className="absolute -top-32 -left-32 w-96 h-96 bg-blue-400/10 rounded-full blur-3xl pointer-events-none" />
