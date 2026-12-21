@@ -53,6 +53,22 @@ export interface DashboardStats {
   sapUniqueCustomers?: number;
 }
 
+function withTimeout<T>(promise: PromiseLike<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+    Promise.resolve(promise).then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 export async function getDashboardStats(): Promise<DashboardStats> {
   const now = new Date();
   const todayStr = getLocalDateString(now);
@@ -63,35 +79,30 @@ export async function getDashboardStats(): Promise<DashboardStats> {
   const lastDay = new Date(currentYear, currentMonth + 1, 0).getDate();
   const monthEndStr = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 
-  try {
-    // P1/P3: Type RPC responses as FinancialSummary | null to enforce correct key access
-    let todaySummaryRes: FinancialSummary | null = null;
-    let monthSummaryRes: FinancialSummary | null = null;
+  // P1/P3: Type RPC responses as FinancialSummary | null to enforce correct key access
+  const [todayRpc, monthRpc, deliveries, workers] = await Promise.all([
+    withTimeout(
+      supabase.rpc('get_financial_summary', { p_start_date: todayStr, p_end_date: todayStr }),
+      15000,
+      'Today financial summary'
+    ).catch((err) => ({ data: null, error: err })),
+    withTimeout(
+      supabase.rpc('get_financial_summary', { p_start_date: monthStartStr, p_end_date: monthEndStr }),
+      15000,
+      'Monthly financial summary'
+    ).catch((err) => ({ data: null, error: err })),
+    withTimeout(getDeliveries(), 15000, 'Deliveries').catch(() => [] as Delivery[]),
+    withTimeout(getWorkers(), 15000, 'Workers').catch(() => [] as Worker[]),
+  ]);
 
-    try {
-      const { data } = await supabase.rpc('get_financial_summary', {
-        p_start_date: todayStr,
-        p_end_date: todayStr,
-      });
-      todaySummaryRes = data as FinancialSummary | null;
-    } catch {
-      todaySummaryRes = null;
-    }
+  if (todayRpc.error && monthRpc.error && !isMockMode()) {
+    throw new Error(
+      (monthRpc.error as any)?.message || (todayRpc.error as any)?.message || 'Financial summary RPC failed'
+    );
+  }
 
-    try {
-      const { data } = await supabase.rpc('get_financial_summary', {
-        p_start_date: monthStartStr,
-        p_end_date: monthEndStr,
-      });
-      monthSummaryRes = data as FinancialSummary | null;
-    } catch {
-      monthSummaryRes = null;
-    }
-
-    const [deliveries, workers] = await Promise.all([
-      getDeliveries().catch(() => [] as Delivery[]),
-      getWorkers().catch(() => [] as Worker[]),
-    ]);
+  const todaySummaryRes = (todayRpc.error ? null : todayRpc.data) as FinancialSummary | null;
+  const monthSummaryRes = (monthRpc.error ? null : monthRpc.data) as FinancialSummary | null;
 
     // ── Helper: Effective Date matching ──────────────────────────────
     const getEffectiveDate = (dateStr: string | null | undefined, createdAtStr: string | null | undefined): string => {
@@ -113,10 +124,11 @@ export async function getDashboardStats(): Promise<DashboardStats> {
 
     let activeWorkersCount = workers.filter((w: Worker) => w.status === 'active').length;
     try {
-      const { count } = await supabase
-        .from('workers')
-        .select('id', { count: 'exact', head: true })
-        .eq('status', 'active');
+      const { count } = await withTimeout(
+        supabase.from('workers').select('id', { count: 'exact', head: true }).eq('status', 'active'),
+        15000,
+        'Active workers count'
+      );
       if (count !== null && count !== undefined && count > 0) {
         activeWorkersCount = count;
       }
@@ -153,10 +165,14 @@ export async function getDashboardStats(): Promise<DashboardStats> {
     let sapImports: any[] = [];
     let isSapFetchSuccess = false;
     try {
-      const [sapItemsRes, sapImpRes] = await Promise.all([
-        supabase.from('sap_sales_import_items').select('*'),
-        supabase.from('sap_sales_imports').select('*'),
-      ]);
+      const [sapItemsRes, sapImpRes] = await withTimeout(
+        Promise.all([
+          supabase.from('sap_sales_import_items').select('*'),
+          supabase.from('sap_sales_imports').select('*'),
+        ]),
+        15000,
+        'SAP baseline sales'
+      );
       if (!sapItemsRes.error && !sapImpRes.error) {
         isSapFetchSuccess = true;
         sapSalesItems = sapItemsRes.data || [];
@@ -258,7 +274,11 @@ export async function getDashboardStats(): Promise<DashboardStats> {
 
     let partyOutstanding = 0;
     try {
-      const { data: pData } = await supabase.from('parties').select('outstanding_amount');
+      const { data: pData } = await withTimeout(
+        supabase.from('parties').select('outstanding_amount'),
+        15000,
+        'Parties outstanding'
+      );
       partyOutstanding = Math.max(0, (pData || []).reduce((sum, p) => sum + Number(p.outstanding_amount || 0), 0));
     } catch {
       // ignore
@@ -359,52 +379,4 @@ export async function getDashboardStats(): Promise<DashboardStats> {
       sapUniqueSkus: sapSkus.size,
       sapUniqueCustomers: sapCustomers.size,
     };
-  } catch (err) {
-    console.error('Error computing dashboard stats:', err);
-    return {
-      todaySales: 0,
-      todayCollections: 0,
-      totalOutstanding: 0,
-      customerAdvance: 0,
-      pendingDeliveriesCount: 0,
-      completedDeliveriesCount: 0,
-      totalExpensesToday: 0,
-      cashExpensesToday: 0,
-      contributionBeforeCogsToday: 0,
-      activeWorkersCount: 0,
-      monthlySales: 0,
-      monthlyCollections: 0,
-      currentMonthSalesCollected: 0,
-      priorPeriodUdhariCollected: 0,
-      currentMonthCreditSales: 0,
-      monthlyUdhari: 0,
-      pendingCreditAmount: 0,
-      pendingCashApprovalAmount: 0,
-      pendingUpiAmount: 0,
-      pendingChequesAmount: 0,
-      incompleteLedgerPartiesCount: 0,
-      monthlyCash: 0,
-      monthlyCheque: 0,
-      todayCogs: 0,
-      todayGrossProfit: 0,
-      todayNetProfit: 0,
-      monthlyCogs: 0,
-      monthlyGrossProfit: 0,
-      monthlyApprovedExpenses: 0,
-      monthlyNetProfit: 0,
-      monthlyGrossMarginPct: null,
-      monthlyNetMarginPct: null,
-      cogsCoveragePct: 100,
-      cogsStatus: 'complete',
-      missingCostSkusCount: 0,
-      sapBaselineSales: 0,
-      distrotrackMonthlySales: 0,
-      totalMonthlySales: 0,
-      hasSapSales: false,
-      goLiveCutoffDate: null,
-      sapSalesCount: 0,
-      sapUniqueSkus: 0,
-      sapUniqueCustomers: 0,
-    };
-  }
 }
