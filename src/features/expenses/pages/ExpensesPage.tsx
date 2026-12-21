@@ -191,11 +191,23 @@ export function ExpensesPage() {
 
   const approvedExpenses = expenses.filter((e) => e.status === 'approved');
   const totalApproved = approvedExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
-  const totalApprovedCash = approvedExpenses
-    .filter((e) => e.payment_method === 'cash' && e.funding_source === 'route_cash')
+  const totalApprovedRouteCash = approvedExpenses
+    .filter((e) => e.funding_source === 'route_cash')
+    .reduce((sum, e) => sum + Number(e.amount || 0), 0);
+  const totalApprovedCashMethod = approvedExpenses
+    .filter((e) => e.payment_method === 'cash')
     .reduce((sum, e) => sum + Number(e.amount || 0), 0);
   const totalApprovedNonCash = approvedExpenses
     .filter((e) => e.payment_method !== 'cash')
+    .reduce((sum, e) => sum + Number(e.amount || 0), 0);
+  const totalApprovedWorkerPersonal = approvedExpenses
+    .filter((e) => e.funding_source === 'worker_personal')
+    .reduce((sum, e) => sum + Number(e.amount || 0), 0);
+  const totalApprovedCompanyDirect = approvedExpenses
+    .filter((e) => e.funding_source === 'company_direct')
+    .reduce((sum, e) => sum + Number(e.amount || 0), 0);
+  const totalApprovedUnknownFunding = approvedExpenses
+    .filter((e) => !e.funding_source || e.funding_source === 'unknown')
     .reduce((sum, e) => sum + Number(e.amount || 0), 0);
   const pendingExpenses = expenses.filter((e) => e.status === 'pending');
   const totalPending = pendingExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
@@ -239,7 +251,7 @@ export function ExpensesPage() {
       case 'cash':
         return (
           <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-green-50 dark:bg-green-950/60 text-green-700 dark:text-green-300 border border-green-200 dark:border-green-800">
-            <Banknote className="h-2.5 w-2.5" /> Cash (Route Impact)
+            <Banknote className="h-2.5 w-2.5" /> Cash
           </span>
         );
       case 'upi':
@@ -295,21 +307,21 @@ export function ExpensesPage() {
           </div>
         </div>
 
-        {/* Approved Cash Expenses */}
+        {/* Approved Cash Expenses (All Cash Method) */}
         <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-2xl p-4 shadow-xs">
           <div className="flex items-center justify-between mb-2">
             <span className="text-xs font-semibold text-surface-500 dark:text-surface-400 uppercase tracking-wide">
-              Approved Cash Expenses
+              Approved Cash Method
             </span>
             <div className="h-8 w-8 rounded-xl bg-green-50 dark:bg-green-950/50 text-green-600 dark:text-green-400 flex items-center justify-center border border-green-100 dark:border-green-800/40">
               <Banknote className="h-4 w-4" />
             </div>
           </div>
           <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-400">
-            {formatCurrency(totalApprovedCash)}
+            {formatCurrency(totalApprovedCashMethod)}
           </div>
           <div className="text-[11px] text-surface-400 mt-0.5">
-            Reduces driver cash handover
+            Route Cash: {formatCurrency(totalApprovedRouteCash)} • Other/Legacy: {formatCurrency(Math.max(0, totalApprovedCashMethod - totalApprovedRouteCash))}
           </div>
         </div>
 
@@ -348,6 +360,25 @@ export function ExpensesPage() {
             {pendingExpenses.length} awaiting admin decision
           </div>
         </div>
+      </div>
+
+      {/* ── Funding Source Breakdown (Reconciles 100% of Approved Expenses) ── */}
+      <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl px-4 py-2.5 flex flex-wrap items-center gap-4 text-xs">
+        <span className="font-bold uppercase tracking-wider text-surface-500 dark:text-surface-400 text-[10px]">
+          Approved Funding Breakdown:
+        </span>
+        <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+          Route Cash: {formatCurrency(totalApprovedRouteCash)}
+        </span>
+        <span className="font-semibold text-amber-700 dark:text-amber-300">
+          Worker Personal: {formatCurrency(totalApprovedWorkerPersonal)}
+        </span>
+        <span className="font-semibold text-blue-700 dark:text-blue-300">
+          Company Direct: {formatCurrency(totalApprovedCompanyDirect)}
+        </span>
+        <span className="font-semibold text-surface-600 dark:text-surface-300">
+          Historical / Unknown: {formatCurrency(totalApprovedUnknownFunding)}
+        </span>
       </div>
 
       {/* ── Filters Bar ─────────────────────────────────────────────── */}
@@ -462,7 +493,11 @@ export function ExpensesPage() {
                   </div>
 
                   {e.status === 'approved' && e.reimbursement_status === 'unpaid' && e.worker_id && (
-                    <div className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">Reimbursement: Unpaid</div>
+                    <div className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                      {(!e.funding_source || e.funding_source === 'unknown')
+                        ? 'Reimbursement: Unpaid (Legacy / Unverified Funding)'
+                        : 'Reimbursement: Unpaid'}
+                    </div>
                   )}
                   {e.status === 'approved' && e.reimbursement_status === 'paid' && (
                     <div className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">Reimbursed</div>
@@ -569,7 +604,9 @@ export function ExpensesPage() {
                           {getStatusBadge(e.status)}
                           {e.status === 'approved' && e.reimbursement_status === 'unpaid' && e.worker_id && (
                             <div className="text-[10px] font-semibold text-amber-600 dark:text-amber-400">
-                              Reimbursement: Unpaid
+                              {(!e.funding_source || e.funding_source === 'unknown')
+                                ? 'Reimbursement: Unpaid (Legacy)'
+                                : 'Reimbursement: Unpaid'}
                             </div>
                           )}
                           {e.status === 'approved' && e.reimbursement_status === 'paid' && (

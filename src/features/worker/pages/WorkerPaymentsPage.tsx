@@ -97,8 +97,11 @@ export function WorkerPaymentsPage() {
           reason: 'Worker corrected payment details',
         });
       }
+      const selectedParty = parties.find((p) => p.id === data.party_id);
       return await createPayment({
         ...data,
+        route_id: selectedParty?.route_id || undefined,
+        collection_scope: data.delivery_id ? undefined : 'prior_outstanding',
         reference_number: data.payment_mode === 'upi' ? data.reference_number.trim() : undefined,
         cheque_number: data.payment_mode === 'cheque' ? data.cheque_number.trim() : undefined,
         notes: data.notes.trim() || undefined,
@@ -539,7 +542,7 @@ export function WorkerPaymentsPage() {
             const statusText = isCreditRow
               ? 'Credit / Udhar'
               : isCashPending
-              ? 'Pending Admin Approval'
+              ? 'Awaiting Admin Approval'
               : isUpiPending
               ? 'Pending Verification'
               : p.payment_mode === 'upi' && p.verification_status === 'verified'

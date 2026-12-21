@@ -68,6 +68,7 @@ interface WorkerPerfRow {
   approved_expenses: number;
   net_profit: number;
   contribution_before_cogs: number;
+  cogs_incomplete: boolean;
 }
 
 export function ReportsPage() {
@@ -422,7 +423,9 @@ export function ReportsPage() {
     ? Number(routeProfitability.totals.net_margin_pct)
     : (totalSalesValue > 0 ? Number(((totalNetProfit / totalSalesValue) * 100).toFixed(2)) : null);
   const cogsCoveragePct = Number(routeProfitability?.totals?.cogs_coverage_pct ?? 100);
-  const cogsStatus = (cogsCoveragePct < 99.9 ? 'incomplete' : 'complete') as 'complete' | 'incomplete';
+  const isCogsIncomplete = cogsCoveragePct < 99.9 || Boolean(routeProfitability?.routes?.some((r) => r.cogs_status === 'incomplete' || (r.missing_cost_items_count ?? 0) > 0));
+  const cogsStatus = (isCogsIncomplete ? 'incomplete' : 'complete') as 'complete' | 'incomplete';
+  const totalContributionBeforeCogs = Number(routeProfitability?.totals?.contribution_before_cogs ?? (totalSalesValue - totalApprovedExpenses));
 
   const totalApprovedCashExpenses = routeProfitability?.totals?.cash_expenses ??
     approvedFilteredExpenses
@@ -735,6 +738,7 @@ export function ReportsPage() {
           approved_expenses: 0,
           net_profit: 0,
           contribution_before_cogs: 0,
+          cogs_incomplete: false,
         };
       }
       const w = workerMap[key];
@@ -749,6 +753,9 @@ export function ReportsPage() {
       w.approved_expenses += Number(rp.approved_expenses || 0);
       w.net_profit += Number(rp.net_profit || (w.gross_profit - w.approved_expenses));
       w.contribution_before_cogs += Number(rp.contribution_before_cogs || 0);
+      if (rp.cogs_status === 'incomplete' || (rp.missing_cost_items_count ?? 0) > 0) {
+        w.cogs_incomplete = true;
+      }
     }
     return Object.values(workerMap).sort((a, b) => b.sales - a.sales);
   }, [routeProfitability]);
@@ -772,12 +779,13 @@ export function ReportsPage() {
     const summaryData = [
       { Metric: 'Reporting Period', Value: dateRange.label },
       { Metric: 'Sales Revenue (Delivered)', Value: totalSalesValue },
-      { Metric: 'Cost of Goods Sold (COGS)', Value: totalCogs },
-      { Metric: 'Gross Profit', Value: totalGrossProfit },
-      { Metric: 'Approved Operating Expenses', Value: totalApprovedExpenses },
-      { Metric: 'Net Profit', Value: totalNetProfit },
-      { Metric: 'Gross Margin %', Value: totalGrossMarginPct !== null ? `${totalGrossMarginPct}%` : 'N/A' },
-      { Metric: 'Net Margin %', Value: totalNetMarginPct !== null ? `${totalNetMarginPct}%` : 'N/A' },
+      { Metric: 'Cost of Goods Sold (COGS)', Value: isCogsIncomplete ? 'Incomplete' : totalCogs },
+      { Metric: 'Gross Profit', Value: isCogsIncomplete ? 'Unavailable' : totalGrossProfit },
+      { Metric: 'Approved Route Operating Expenses', Value: totalApprovedExpenses },
+      { Metric: 'Contribution Before COGS', Value: totalContributionBeforeCogs },
+      { Metric: 'Net Profit', Value: isCogsIncomplete ? 'Unavailable' : totalNetProfit },
+      { Metric: 'Gross Margin %', Value: isCogsIncomplete ? 'Unavailable' : (totalGrossMarginPct !== null ? `${totalGrossMarginPct}%` : 'N/A') },
+      { Metric: 'Net Margin %', Value: isCogsIncomplete ? 'Unavailable' : (totalNetMarginPct !== null ? `${totalNetMarginPct}%` : 'N/A') },
       { Metric: 'COGS Coverage %', Value: `${cogsCoveragePct}%` },
       { Metric: 'COGS Status', Value: cogsStatus },
       { Metric: 'Total Realized Collections', Value: totalActualCollections },
@@ -791,24 +799,27 @@ export function ReportsPage() {
 
     if (routeProfitability?.routes && routeProfitability.routes.length > 0) {
       const wsRoutes = XLSX.utils.json_to_sheet(
-        routeProfitability.routes.map((r) => ({
+        routeProfitability.routes.map((r) => {
+          const rInc = r.cogs_status === 'incomplete' || (r.missing_cost_items_count ?? 0) > 0;
+          return {
           'Route Code': r.route_code,
           'Route Name': r.route_name,
           'Date': r.date,
           'Worker': r.worker_name || '—',
           'Delivered Sales': r.sales,
-          'COGS': r.cogs ?? 0,
-          'Gross Profit': r.gross_profit ?? (r.sales - (r.cogs ?? 0)),
+          'COGS': rInc ? 'Incomplete' : (r.cogs ?? 0),
+          'Gross Profit': rInc ? 'Unavailable' : (r.gross_profit ?? (r.sales - (r.cogs ?? 0))),
           'Approved Expenses': r.approved_expenses,
-          'Net Profit': r.net_profit ?? ((r.gross_profit ?? (r.sales - (r.cogs ?? 0))) - r.approved_expenses),
-          'Net Margin %': r.sales > 0 ? `${(((r.net_profit ?? (r.sales - (r.cogs ?? 0) - r.approved_expenses)) / r.sales) * 100).toFixed(1)}%` : 'N/A',
+          'Contribution Before COGS': r.contribution_before_cogs ?? (r.sales - r.approved_expenses),
+          'Net Profit': rInc ? 'Unavailable' : (r.net_profit ?? ((r.gross_profit ?? (r.sales - (r.cogs ?? 0))) - r.approved_expenses)),
+          'Net Margin %': rInc ? 'Unavailable' : (r.sales > 0 ? `${(((r.net_profit ?? (r.sales - (r.cogs ?? 0) - r.approved_expenses)) / r.sales) * 100).toFixed(1)}%` : 'N/A'),
           'Cost Status': r.cogs_status || 'complete',
           'Cash Collected': r.cash_collected,
           'Credit Sales': r.credit_sales,
           'Expected Cash': r.expected_cash,
           'Actual Cash': r.actual_cash_returned,
           'Cash Discrepancy': r.cash_discrepancy,
-        }))
+        };})
       );
       XLSX.utils.book_append_sheet(wb, wsRoutes, 'Route Profitability');
     }
@@ -838,10 +849,11 @@ export function ReportsPage() {
           'Worker Name': w.worker_name,
           'Picklists': w.picklist_count,
           'Commercial Sales': w.sales,
-          'COGS': w.cogs,
-          'Gross Profit': w.gross_profit,
+          'COGS': w.cogs_incomplete ? 'Incomplete' : w.cogs,
+          'Gross Profit': w.cogs_incomplete ? 'Unavailable' : w.gross_profit,
           'Approved Expenses': w.approved_expenses,
-          'Net Profit': w.net_profit,
+          'Contribution Before COGS': w.contribution_before_cogs,
+          'Net Profit': w.cogs_incomplete ? 'Unavailable' : w.net_profit,
           'Cash Collected': w.cash_collected,
           'UPI Collected': w.upi_collected,
           'Cheque Total': w.cheque_total,
@@ -986,11 +998,11 @@ export function ReportsPage() {
       {/* ── Profitability Coverage Notice ────────────────────────────── */}
       {cogsStatus === 'incomplete' && (
         <div className="p-3 bg-amber-500/10 border border-amber-300 dark:border-amber-700/50 rounded-2xl flex items-center justify-between gap-3 text-xs text-amber-800 dark:text-amber-200">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="font-bold uppercase tracking-wider text-[11px] bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 px-2 py-0.5 rounded">
               COGS Incomplete ({cogsCoveragePct}% coverage)
             </span>
-            <span>Some sold SKUs do not have confirmed SAP purchase/GR inward cost records. Profitability strictly reflects available cost data.</span>
+            <span>Some sold SKUs lack confirmed SAP purchase/GR inward cost records. Gross Profit, Net Profit, and Margins are marked <strong>Unavailable</strong> (Contribution before COGS: <strong>{formatCurrency(totalContributionBeforeCogs)}</strong>).</span>
           </div>
         </div>
       )}
@@ -1005,25 +1017,25 @@ export function ReportsPage() {
 
         <StatCard
           label="Cost of Goods Sold (COGS)"
-          value={formatCurrency(totalCogs)}
+          value={isCogsIncomplete ? 'Incomplete' : formatCurrency(totalCogs)}
           icon={<Package className="h-5 w-5 text-amber-600 dark:text-amber-400" />}
         />
 
         <StatCard
-          label={`Gross Profit (${totalGrossMarginPct !== null ? `${totalGrossMarginPct}%` : 'N/A'})`}
-          value={formatCurrency(totalGrossProfit)}
+          label={isCogsIncomplete ? 'Gross Profit (Unavailable)' : `Gross Profit (${totalGrossMarginPct !== null ? `${totalGrossMarginPct}%` : 'N/A'})`}
+          value={isCogsIncomplete ? 'Unavailable' : formatCurrency(totalGrossProfit)}
           icon={<CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />}
         />
 
         <StatCard
-          label="Operating Expenses"
+          label="Route Operating Expenses"
           value={formatCurrency(totalApprovedExpenses)}
           icon={<Receipt className="h-5 w-5 text-rose-500 dark:text-rose-400" />}
         />
 
         <StatCard
-          label={`Net Profit (${totalNetMarginPct !== null ? `${totalNetMarginPct}%` : 'N/A'})`}
-          value={formatCurrency(totalNetProfit)}
+          label={isCogsIncomplete ? 'Net Profit (Unavailable)' : `Net Profit (${totalNetMarginPct !== null ? `${totalNetMarginPct}%` : 'N/A'})`}
+          value={isCogsIncomplete ? 'Unavailable' : formatCurrency(totalNetProfit)}
           icon={<DollarSign className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />}
         />
       </div>
@@ -2123,20 +2135,22 @@ export function ReportsPage() {
                       {formatCurrency(w.sales)}
                     </td>
                     <td className="text-right font-semibold text-amber-700 dark:text-amber-400 tabular-nums">
-                      {formatCurrency(w.cogs)}
+                      {w.cogs_incomplete ? <span className="text-xs">Incomplete</span> : formatCurrency(w.cogs)}
                     </td>
                     <td className="text-right font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
-                      {formatCurrency(w.gross_profit)}
+                      {w.cogs_incomplete ? <span className="text-xs text-amber-600 dark:text-amber-400">Unavailable</span> : formatCurrency(w.gross_profit)}
                     </td>
                     <td className="text-right text-rose-600 dark:text-rose-400 tabular-nums">
                       {formatCurrency(w.approved_expenses)}
                     </td>
                     <td className={`text-right font-black tabular-nums ${
-                      w.net_profit >= 0
-                        ? 'text-indigo-700 dark:text-indigo-300'
-                        : 'text-rose-600 dark:text-rose-400'
+                      w.cogs_incomplete
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : w.net_profit >= 0
+                          ? 'text-indigo-700 dark:text-indigo-300'
+                          : 'text-rose-600 dark:text-rose-400'
                     }`}>
-                      {formatCurrency(w.net_profit)}
+                      {w.cogs_incomplete ? <span className="text-xs">Unavailable</span> : formatCurrency(w.net_profit)}
                     </td>
                     <td className="text-right text-emerald-700 dark:text-emerald-400 tabular-nums">
                       {formatCurrency(w.cash_collected)}
@@ -2159,10 +2173,10 @@ export function ReportsPage() {
                     <td className="text-surface-900 dark:text-white uppercase">Totals ({workerPerfRows.length} Workers)</td>
                     <td className="text-center">{workerPerfRows.reduce((s, w) => s + w.picklist_count, 0)}</td>
                     <td className="text-right text-blue-700 dark:text-blue-300">{formatCurrency(workerPerfRows.reduce((s, w) => s + w.sales, 0))}</td>
-                    <td className="text-right text-amber-700 dark:text-amber-400">{formatCurrency(workerPerfRows.reduce((s, w) => s + w.cogs, 0))}</td>
-                    <td className="text-right text-emerald-700 dark:text-emerald-400">{formatCurrency(workerPerfRows.reduce((s, w) => s + w.gross_profit, 0))}</td>
+                    <td className="text-right text-amber-700 dark:text-amber-400">{isCogsIncomplete ? 'Incomplete' : formatCurrency(workerPerfRows.reduce((s, w) => s + w.cogs, 0))}</td>
+                    <td className="text-right text-emerald-700 dark:text-emerald-400">{isCogsIncomplete ? 'Unavailable' : formatCurrency(workerPerfRows.reduce((s, w) => s + w.gross_profit, 0))}</td>
                     <td className="text-right text-rose-600">{formatCurrency(workerPerfRows.reduce((s, w) => s + w.approved_expenses, 0))}</td>
-                    <td className="text-right text-indigo-700 dark:text-indigo-300">{formatCurrency(workerPerfRows.reduce((s, w) => s + w.net_profit, 0))}</td>
+                    <td className="text-right text-indigo-700 dark:text-indigo-300">{isCogsIncomplete ? 'Unavailable' : formatCurrency(workerPerfRows.reduce((s, w) => s + w.net_profit, 0))}</td>
                     <td className="text-right text-emerald-700">{formatCurrency(workerPerfRows.reduce((s, w) => s + w.cash_collected, 0))}</td>
                     <td className="text-right text-cyan-700">{formatCurrency(workerPerfRows.reduce((s, w) => s + w.upi_collected, 0))}</td>
                     <td className="text-right text-surface-700">{formatCurrency(workerPerfRows.reduce((s, w) => s + w.cheque_total, 0))}</td>

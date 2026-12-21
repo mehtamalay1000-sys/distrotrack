@@ -80,13 +80,10 @@ export function DashboardPage() {
             ).toFixed(2)
           )
         );
-  const pendingBreakdownText = [
-    stats.pendingCashApprovalAmount > 0 ? `Pending Cash: ${formatCurrency(stats.pendingCashApprovalAmount)}` : '',
-    stats.pendingUpiAmount > 0 ? `Pending UPI: ${formatCurrency(stats.pendingUpiAmount)}` : '',
-    stats.pendingChequesAmount > 0 ? `Pending Chq: ${formatCurrency(stats.pendingChequesAmount)}` : '',
-  ]
-    .filter(Boolean)
-    .join(' • ');
+  const hasPendingBreakdown =
+    stats.pendingCashApprovalAmount > 0 ||
+    stats.pendingUpiAmount > 0 ||
+    stats.pendingChequesAmount > 0;
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto w-full min-w-0">
@@ -130,9 +127,35 @@ export function DashboardPage() {
                 ? `Unpaid credit (legacy ledgers incomplete: ${stats.incompleteLedgerPartiesCount} parties)`
                 : 'Unpaid credit (excl. pending cash/bank)'}
             </div>
-            {pendingBreakdownText && (
-              <div className="text-amber-800 dark:text-amber-300 font-semibold">
-                {pendingBreakdownText}
+            {hasPendingBreakdown && (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-amber-800 dark:text-amber-300 font-semibold">
+                {stats.pendingCashApprovalAmount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/admin/payments?tab=pending_cash')}
+                    className="underline decoration-amber-500/60 hover:text-amber-950 dark:hover:text-amber-100 cursor-pointer"
+                  >
+                    Pending Cash: {formatCurrency(stats.pendingCashApprovalAmount)}
+                  </button>
+                )}
+                {stats.pendingUpiAmount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/admin/payments?tab=upi&upi_status=pending_verification')}
+                    className="underline decoration-amber-500/60 hover:text-amber-950 dark:hover:text-amber-100 cursor-pointer"
+                  >
+                    Pending UPI: {formatCurrency(stats.pendingUpiAmount)}
+                  </button>
+                )}
+                {stats.pendingChequesAmount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/admin/payments?tab=cheques&cheque_status=pending')}
+                    className="underline decoration-amber-500/60 hover:text-amber-950 dark:hover:text-amber-100 cursor-pointer"
+                  >
+                    Pending Chq: {formatCurrency(stats.pendingChequesAmount)}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -284,9 +307,35 @@ export function DashboardPage() {
                   ? `Unpaid credit (legacy ledgers incomplete: ${stats.incompleteLedgerPartiesCount} parties)`
                   : 'Unpaid credit (excl. pending cash/bank)'}
               </div>
-              {pendingBreakdownText && (
-                <div className="text-amber-700 dark:text-amber-300 font-semibold">
-                  {pendingBreakdownText}
+              {hasPendingBreakdown && (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-amber-700 dark:text-amber-300 font-semibold">
+                  {stats.pendingCashApprovalAmount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => navigate('/admin/payments?tab=pending_cash')}
+                      className="underline decoration-amber-500/60 hover:text-amber-950 dark:hover:text-amber-100 cursor-pointer"
+                    >
+                      Pending Cash: {formatCurrency(stats.pendingCashApprovalAmount)}
+                    </button>
+                  )}
+                  {stats.pendingUpiAmount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => navigate('/admin/payments?tab=upi&upi_status=pending_verification')}
+                      className="underline decoration-amber-500/60 hover:text-amber-950 dark:hover:text-amber-100 cursor-pointer"
+                    >
+                      Pending UPI: {formatCurrency(stats.pendingUpiAmount)}
+                    </button>
+                  )}
+                  {stats.pendingChequesAmount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => navigate('/admin/payments?tab=cheques&cheque_status=pending')}
+                      className="underline decoration-amber-500/60 hover:text-amber-950 dark:hover:text-amber-100 cursor-pointer"
+                    >
+                      Pending Chq: {formatCurrency(stats.pendingChequesAmount)}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
