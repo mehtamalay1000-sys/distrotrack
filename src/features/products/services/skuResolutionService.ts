@@ -13,6 +13,7 @@ import {
   getProductMasterSKUs,
   SAP_PRODUCT_MASTER,
   SAP_MRP_CATALOG,
+  VERIFIED_SAP_PRODUCTS,
   type ProductMasterEntry,
 } from '@/features/products/data/productMaster';
 import { RAW_SAP_PRODUCTS } from '@/features/products/data/sapCatalogData';
@@ -118,6 +119,11 @@ export function resolveSkuFromDescription(description: string): ProductMasterEnt
 
   // 1. Check Active Product Master (exact normalized name)
   for (const p of SAP_PRODUCT_MASTER) {
+    if (normalizeProductText(p.name) === norm) return p;
+  }
+
+  // 1b. Check Verified December SAP SKUs (exact normalized name)
+  for (const p of VERIFIED_SAP_PRODUCTS) {
     if (normalizeProductText(p.name) === norm) return p;
   }
 

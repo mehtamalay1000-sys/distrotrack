@@ -2051,9 +2051,10 @@ export function ReportsPage() {
                 {skuRows.length > 0 && (() => {
                   const totalDelivered = skuRows.reduce((s, r) => s + r.deliveredQty, 0);
                   const totalVal = skuRows.reduce((s, r) => s + r.deliveredValue, 0);
+                  const anySkuMissingCost = skuRows.some((r) => r.cogsStatus === 'incomplete');
                   const totalSkuCogs = skuRows.reduce((s, r) => s + (r.cogs || 0), 0);
                   const totalSkuGp = skuRows.reduce((s, r) => s + (r.grossProfit || 0), 0);
-                  const avgMargin = totalVal > 0 ? ((totalSkuGp / totalVal) * 100).toFixed(1) : null;
+                  const avgMargin = !anySkuMissingCost && totalVal > 0 ? ((totalSkuGp / totalVal) * 100).toFixed(1) : null;
                   return (
                     <tfoot>
                       <tr className="bg-surface-100/80 dark:bg-surface-750 font-black border-t-2 border-surface-300 dark:border-surface-600">
@@ -2066,13 +2067,13 @@ export function ReportsPage() {
                         </td>
                         <td></td>
                         <td className="text-right text-amber-700 dark:text-amber-400 tabular-nums">
-                          {formatCurrency(totalSkuCogs)}
+                          {anySkuMissingCost ? 'Unavailable' : formatCurrency(totalSkuCogs)}
                         </td>
                         <td className="text-right text-emerald-700 dark:text-emerald-400 tabular-nums">
-                          {formatCurrency(totalSkuGp)}
+                          {anySkuMissingCost ? 'Unavailable' : formatCurrency(totalSkuGp)}
                         </td>
                         <td className="text-right text-surface-600 dark:text-surface-400 tabular-nums">
-                          {avgMargin !== null ? `${avgMargin}%` : 'N/A'}
+                          {anySkuMissingCost ? 'Unavailable' : (avgMargin !== null ? `${avgMargin}%` : 'N/A')}
                         </td>
                         <td></td>
                       </tr>

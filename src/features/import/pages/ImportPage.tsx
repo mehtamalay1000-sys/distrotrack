@@ -68,10 +68,13 @@ export function ImportPage() {
 
   const { data: workers = [] } = useQuery({ queryKey: ['workers'], queryFn: getWorkers });
 
+  const unresolvedSkuCount =
+    (productMatchResult?.unmappedCount ?? 0) + (productMatchResult?.historicalMatchesCount ?? 0);
   const validationBlocked =
-    (parsedPicklist?.validation?.status === 'mismatch' ||
+    unresolvedSkuCount > 0 ||
+    ((parsedPicklist?.validation?.status === 'mismatch' ||
       parsedPicklist?.validation?.status === 'unverified') &&
-    ackedPicklist !== parsedPicklist?.picklistNumber;
+      ackedPicklist !== parsedPicklist?.picklistNumber);
 
   const importMutation = useMutation({
     mutationFn: async () => {
@@ -938,8 +941,10 @@ export function ImportPage() {
               onClick={() => importMutation.mutate()}
               icon={<CheckCircle2 className="h-5 w-5" />}
             >
-              {validationBlocked
-                ? 'Resolve the Picklist Check Above to Continue'
+              {unresolvedSkuCount > 0
+                ? `Resolve ${unresolvedSkuCount} Unmapped / Historical SKU(s) in Product Matching Tab to Continue`
+                : validationBlocked
+                  ? 'Resolve the Picklist Check Above to Continue'
                 : !deliveryDate && !assignedWorkerId
                 ? 'Select Delivery Date & Worker to Continue'
                 : !deliveryDate

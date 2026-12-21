@@ -2,11 +2,113 @@ import { supabase, isMockMode } from '@/lib/supabase';
 import { mockStore } from '@/lib/mockStore';
 import type { ParsedPicklist, MatchResult } from '../parsers/types';
 import { upsertPartyByCode } from '@/features/parties/services/partyService';
-import { lookupProductBySku, upsertProductBySku } from '@/features/products/services/productService';
+import { lookupProductBySku, upsertProductBySku, isValidProductUuid } from '@/features/products/services/productService';
 import { resolveCanonicalProductIdentity } from '@/features/products/services/skuResolutionService';
 import { validateProductRow } from '../parsers/helpers';
-import type { Picklist } from '@/lib/database.types';
+import type { Picklist, Product } from '@/lib/database.types';
 import { addNotification } from '@/features/notifications/services/notificationService';
+
+interface SkuCandidate {
+  sku: string;
+  name: string;
+  mrp: number;
+  rate: number;
+}
+
+/**
+ * Pre-resolves every SKU in the SAP import to an actual database Product UUID BEFORE any DB writes.
+ * Never skips free or unmapped products and never permits synthetic "unmapped-*" IDs.
+ */
+async function resolveAndCacheImportProducts(
+  picklist: ParsedPicklist,
+  matchResult: MatchResult
+): Promise<Map<string, Product>> {
+  const candidates = new Map<string, SkuCandidate>();
+
+  const register = (rawSku: string, rawName: string, mrp: number, rate: number) => {
+    const resolved = resolveCanonicalProductIdentity(rawSku, rawName, rate || mrp);
+    const finalSku = (resolved.isCanonical && resolved.canonicalSku ? resolved.canonicalSku : rawSku).trim().toUpperCase();
+    const finalName = (resolved.isCanonical && resolved.officialName ? resolved.officialName : rawName || finalSku).trim();
+    if (!finalSku) return;
+    if (!candidates.has(finalSku)) {
+      candidates.set(finalSku, {
+        sku: finalSku,
+        name: finalName,
+        mrp: resolved.mrp || mrp || 0,
+        rate: rate || mrp || 0,
+      });
+    }
+  };
+
+  for (const lItem of picklist.loadItems || []) {
+    const matched = picklist.items.find((it) => it.sku.trim().toUpperCase() === lItem.sku.trim().toUpperCase());
+    register(lItem.sku, matched?.productName || lItem.sku, matched?.rate || 0, matched?.rate || 0);
+  }
+  for (const it of picklist.items || []) {
+    register(it.sku, it.productName, it.rate || 0, it.rate || 0);
+  }
+  for (const pair of matchResult.pairs || []) {
+    for (const it of pair.invoice?.items || []) {
+      register(it.sku, it.productName, it.mrp || 0, it.rate || 0);
+    }
+    for (const it of pair.picklistParty?.items || []) {
+      register(it.sku, it.productName, it.rate || 0, it.rate || 0);
+    }
+  }
+
+  const productCache = new Map<string, Product>();
+  const unresolvedSkus: string[] = [];
+
+  for (const [normSku, cand] of candidates.entries()) {
+    try {
+      let prod = await lookupProductBySku(normSku);
+      if (!prod) {
+        prod = await upsertProductBySku(cand.sku, cand.name, cand.mrp, cand.rate);
+      }
+      if (!prod || (!isMockMode() && !isValidProductUuid(prod.id))) {
+        unresolvedSkus.push(`${cand.sku} (${cand.name})`);
+      } else {
+        productCache.set(normSku, prod);
+      }
+    } catch {
+      unresolvedSkus.push(`${cand.sku} (${cand.name})`);
+    }
+  }
+
+  if (unresolvedSkus.length > 0) {
+    throw new Error(
+      `UNRESOLVED_SKUS: ${unresolvedSkus.join(', ')} are not in Product Master. Add them via the Unmapped tab before importing.`
+    );
+  }
+
+  return productCache;
+}
+
+/**
+ * Best-effort rollback of partially created import records if any persistence step fails.
+ */
+async function cleanupPartialImport(
+  picklistId: string,
+  createdInvoiceIds: string[],
+  createdDeliveryIds: string[]
+): Promise<void> {
+  if (!picklistId || isMockMode()) return;
+  try {
+    if (createdDeliveryIds.length > 0) {
+      await supabase.from('delivery_items').delete().in('delivery_id', createdDeliveryIds);
+    }
+    await supabase.from('deliveries').delete().eq('picklist_id', picklistId);
+    if (createdInvoiceIds.length > 0) {
+      await supabase.from('invoice_items').delete().in('invoice_id', createdInvoiceIds);
+    }
+    await supabase.from('invoices').delete().eq('picklist_id', picklistId);
+    await supabase.from('picklist_items').delete().eq('picklist_id', picklistId);
+    await supabase.from('picklist_load_items').delete().eq('picklist_id', picklistId);
+    await supabase.from('picklists').delete().eq('id', picklistId);
+  } catch (cleanupErr) {
+    console.error(`[IMPORT] Failed to clean up partial import for picklist ${picklistId}:`, cleanupErr);
+  }
+}
 
 /**
  * Commits a fully validated SAP import to Supabase database (or local store).
@@ -35,6 +137,12 @@ export async function confirmImportToDatabase(
   // ── IDEMPOTENCY GUARD: Check if this picklist was already imported ──
   // This is the single most important duplicate-prevention check.
   // A second import of the same PDF must never silently create a second record.
+  let hasPendingRetryKey = false;
+  try {
+    hasPendingRetryKey = Boolean(sessionStorage.getItem(`dt_sap_import_key_${picklist.picklistNumber}`));
+  } catch {}
+
+  if (!hasPendingRetryKey) {
   try {
     const { data: existingPicklist } = await supabase
       .from('picklists')
@@ -68,40 +176,307 @@ export async function confirmImportToDatabase(
     // For network errors: log and continue (the DB unique constraint will still catch it)
     console.warn('[IMPORT] Could not pre-check for duplicate picklist:', err);
   }
+  }
 
-  // 1. Ensure Route exists or get first active route
-  let routeId: string | null = null;
-  try {
-    const { data: existingRoute } = await supabase
-      .from('routes')
-      .select('id')
-      .eq('code', picklist.routeCode)
-      .single();
+  // 0. Pre-flight SKU resolution BEFORE any DB writes
+  const productCache = await resolveAndCacheImportProducts(picklist, matchResult);
 
-    if (existingRoute) {
-      routeId = existingRoute.id;
+  // ── DATABASE-LEVEL ATOMIC IMPORT (Non-Mock Mode) ─────────────────────────
+  if (!isMockMode()) {
+    const idempStorageKey = `dt_sap_import_key_${picklist.picklistNumber}`;
+    let idempotencyKey = '';
+    try {
+      idempotencyKey = sessionStorage.getItem(idempStorageKey) || '';
+      if (!idempotencyKey) {
+        idempotencyKey = (typeof crypto !== 'undefined' && crypto.randomUUID)
+          ? crypto.randomUUID()
+          : `sap-${picklist.picklistNumber}-${Date.now()}`;
+        sessionStorage.setItem(idempStorageKey, idempotencyKey);
+      }
+    } catch {
+      idempotencyKey = `sap-${picklist.picklistNumber}-${Date.now()}`;
+    }
+
+    const manifestItems = (picklist.loadItems && picklist.loadItems.length > 0)
+      ? picklist.loadItems
+      : Array.from(
+          picklist.items.reduce((acc, it) => {
+            const physicalQty = (it.quantity || 0) + (it.freeQuantity || 0);
+            if (it.sku && physicalQty > 0) {
+              acc.set(it.sku, (acc.get(it.sku) || 0) + it.quantity);
+            }
+            return acc;
+          }, new Map<string, number>()).entries()
+        ).map(([sku, quantity]) => ({ sku, quantity }));
+
+    const loadItemsPayload = manifestItems.map((lItem) => {
+      const normSku = lItem.sku.trim().toUpperCase();
+      const prod = productCache.get(normSku);
+      if (!prod || !isValidProductUuid(prod.id)) {
+        throw new Error(`UNRESOLVED_SKU: Missing database UUID for load item SKU ${lItem.sku}`);
+      }
+      return {
+        product_id: prod.id,
+        sku: lItem.sku.trim(),
+        loaded_quantity: lItem.quantity,
+      };
+    });
+
+    const processedBatchInvoiceNumbers = new Set<string>();
+    const stopsPayload: Array<Record<string, unknown>> = [];
+
+    for (const pair of matchResult.pairs) {
+      if (!pair.partyCode) continue;
+      if (pair.invoice?.invoiceNumber) {
+        const normNo = pair.invoice.invoiceNumber.trim().toUpperCase();
+        if (processedBatchInvoiceNumbers.has(normNo)) continue;
+        processedBatchInvoiceNumbers.add(normNo);
+      }
+
+      const invoicePayload = pair.invoice
+        ? {
+            invoice_number: pair.invoice.invoiceNumber.trim(),
+            route_code: pair.invoice.routeCode || picklist.routeCode || 'R-SAP',
+            sales_rep: pair.invoice.salesRep || null,
+            date: pair.invoice.date || sapBillingDate,
+            billing_date: pair.invoice.date || sapBillingDate,
+            gross_amount: pair.invoice.grossAmount ?? null,
+            discount_amount: pair.invoice.schemeDiscount ?? null,
+            taxable_amount: pair.invoice.taxableAmount ?? null,
+            tax_amount: pair.invoice.taxAmount ?? 0,
+            cgst_amount: pair.invoice.cgstAmount ?? null,
+            sgst_amount: pair.invoice.sgstAmount ?? null,
+            round_off: pair.invoice.roundOff ?? null,
+            total_amount: pair.invoice.totalAmount ?? 0,
+            net_amount: pair.invoice.netAmount ?? 0,
+            sap_raw_data: pair.invoice.rawText || null,
+            items: (pair.invoice.items || [])
+              .filter((item) => !validateProductRow({
+                sku: item.sku,
+                productName: item.productName,
+                mrp: item.mrp,
+                rate: item.rate,
+                quantity: item.quantity,
+                freeQuantity: item.freeQuantity || 0,
+                amount: item.amount,
+              }))
+              .map((item) => {
+                const resolved = resolveCanonicalProductIdentity(item.sku, item.productName, item.rate || item.mrp);
+                const finalSku = (resolved.isCanonical && resolved.canonicalSku ? resolved.canonicalSku : item.sku).trim().toUpperCase();
+                const finalName = resolved.isCanonical && resolved.officialName ? resolved.officialName : item.productName;
+                const prod = productCache.get(finalSku);
+                if (!prod || !isValidProductUuid(prod.id)) {
+                  throw new Error(`UNRESOLVED_SKU: Missing database UUID for invoice item SKU ${finalSku}`);
+                }
+                return {
+                  product_id: prod.id,
+                  sku: finalSku,
+                  product_name: finalName,
+                  quantity: item.quantity,
+                  free_quantity: item.freeQuantity || 0,
+                  mrp: item.mrp,
+                  rate: item.rate,
+                  amount: item.amount,
+                  tax_amount: item.taxAmount,
+                };
+              }),
+          }
+        : null;
+
+      const picklistItemsPayload = (pair.picklistParty?.items || [])
+        .filter((item) => !validateProductRow({
+          sku: item.sku,
+          productName: item.productName,
+          mrp: item.rate,
+          rate: item.rate,
+          quantity: item.quantity,
+          freeQuantity: item.freeQuantity,
+          amount: item.amount,
+        }))
+        .map((item) => {
+          const resolved = resolveCanonicalProductIdentity(item.sku, item.productName, item.rate);
+          const finalSku = (resolved.isCanonical && resolved.canonicalSku ? resolved.canonicalSku : item.sku).trim().toUpperCase();
+          const finalName = resolved.isCanonical && resolved.officialName ? resolved.officialName : item.productName;
+          const prod = productCache.get(finalSku);
+          if (!prod || !isValidProductUuid(prod.id)) {
+            throw new Error(`UNRESOLVED_SKU: Missing database UUID for picklist item SKU ${finalSku}`);
+          }
+          return {
+            product_id: prod.id,
+            sku: finalSku,
+            product_name: finalName,
+            quantity: item.quantity,
+            free_quantity: item.freeQuantity || 0,
+            rate: item.rate,
+            amount: item.amount,
+          };
+        });
+
+      const sourceDeliveryItems = (pair.invoice?.items && pair.invoice.items.length > 0)
+        ? pair.invoice.items
+        : (pair.picklistParty?.items || []);
+
+      const deliveryItemsPayload = sourceDeliveryItems.map((item) => {
+        const resolved = resolveCanonicalProductIdentity(item.sku, item.productName, item.rate);
+        const finalSku = (resolved.isCanonical && resolved.canonicalSku ? resolved.canonicalSku : item.sku).trim().toUpperCase();
+        const finalName = resolved.isCanonical && resolved.officialName ? resolved.officialName : item.productName;
+        const prod = productCache.get(finalSku);
+        if (!prod || !isValidProductUuid(prod.id)) {
+          throw new Error(`UNRESOLVED_SKU: Missing database UUID for delivery item SKU ${finalSku}`);
+        }
+        return {
+          product_id: prod.id,
+          sku: finalSku,
+          product_name: finalName,
+          ordered_qty: item.quantity,
+          free_quantity: item.freeQuantity || 0,
+          rate: item.rate,
+          amount: item.amount,
+          ordered_amount: item.amount,
+        };
+      });
+
+      stopsPayload.push({
+        party_code: pair.partyCode,
+        party_name: pair.partyName,
+        total_amount: pair.invoice?.netAmount || pair.picklistParty?.totalAmount || 0,
+        invoice: invoicePayload,
+        picklist_items: picklistItemsPayload,
+        delivery_items: deliveryItemsPayload,
+      });
+    }
+
+    const { data: rpcData, error: rpcErr } = await supabase.rpc('import_sap_picklist_atomic', {
+      p_payload: {
+        picklist_number: picklist.picklistNumber,
+        delivery_date: scheduledDeliveryDate,
+        billing_date: sapBillingDate,
+        route_code: (picklist.routeCode || 'R-SAP').trim(),
+        route_name: picklist.routeName || 'SAP Imported Route',
+        worker_id: assignedWorkerId || null,
+        total_amount: picklist.totalAmount,
+        total_items: picklist.totalItems,
+        total_parties: partyCount,
+        notes: `Imported via SAP PDF. Matched ${matchResult.matchedCount} bills.`,
+        idempotency_key: idempotencyKey,
+        load_items: loadItemsPayload,
+        stops: stopsPayload,
+      },
+    });
+
+    if (rpcErr || !rpcData?.success || !rpcData?.picklist) {
+      const msg = rpcErr?.message || 'Atomic SAP import RPC failed';
+      try {
+        if (msg.includes('DUPLICATE IMPORT BLOCKED')) {
+          sessionStorage.removeItem(idempStorageKey);
+        }
+        await supabase.rpc('log_system_event', {
+          p_user_id: assignedWorkerId || '',
+          p_user_name: 'Admin',
+          p_role: 'admin',
+          p_module: 'import',
+          p_action: msg.includes('DUPLICATE IMPORT BLOCKED') ? 'import_blocked_duplicate' : 'import_failed',
+          p_status: 'failure',
+          p_detail: msg,
+          p_entity_type: 'picklist',
+          p_entity_id: picklist.picklistNumber,
+        });
+      } catch {}
+      throw new Error(msg);
+    }
+
+    try {
+      sessionStorage.removeItem(idempStorageKey);
+    } catch {}
+
+    const picklistRecord = rpcData.picklist as Picklist;
+
+    try {
+      const formattedDate = new Date(scheduledDeliveryDate + 'T00:00:00').toLocaleDateString('en-IN', {
+        weekday: 'short',
+        day: 'numeric',
+        month: 'short',
+      });
+      addNotification({
+        recipient_role: 'admin',
+        type: 'picklist',
+        title: `Picklist #${picklistRecord.picklist_number} Imported`,
+        message: `Route ${picklist.routeName || picklist.routeCode} scheduled for delivery on ${formattedDate} (${matchResult.pairs.length} stops, ₹${Number(picklist.totalAmount || 0).toLocaleString('en-IN')}).`,
+        link: '/admin/picklists',
+      });
       if (assignedWorkerId) {
-        await supabase
+        addNotification({
+          recipient_role: 'worker',
+          recipient_worker_id: assignedWorkerId,
+          type: 'picklist',
+          title: `New Route Assigned: ${picklist.routeName || picklist.routeCode}`,
+          message: `You have been assigned ${picklist.routeName || picklist.routeCode} for delivery on ${formattedDate} with ${matchResult.pairs.length} customer stops.`,
+          link: '/w/route',
+        });
+      }
+      await supabase.rpc('log_system_event', {
+        p_user_id: assignedWorkerId || '',
+        p_user_name: 'Admin',
+        p_role: 'admin',
+        p_module: 'import',
+        p_action: rpcData.idempotent_replay ? 'import_idempotent_replay' : 'import_completed',
+        p_status: 'success',
+        p_detail: `Picklist #${picklistRecord.picklist_number} imported atomically (${matchResult.pairs.length} stops, ₹${Number(picklist.totalAmount || 0).toLocaleString('en-IN')})`,
+        p_entity_type: 'picklist',
+        p_entity_id: picklistRecord.id,
+      });
+    } catch {}
+
+    return picklistRecord;
+  }
+
+  // 1. Ensure Route exists cleanly (avoid .single() PGRST116 on 0 or >1 rows)
+  let routeId: string | null = null;
+  const targetRouteCode = (picklist.routeCode || 'R-SAP').trim();
+  try {
+    const { data: routeRows, error: routeQueryErr } = await supabase
+      .from('routes')
+      .select('id, code, name')
+      .eq('code', targetRouteCode)
+      .limit(2);
+
+    if (routeQueryErr) {
+      throw new Error(`Route lookup failed for "${targetRouteCode}": ${routeQueryErr.message}`);
+    }
+    if (routeRows && routeRows.length > 1) {
+      throw new Error(`AMBIGUOUS_ROUTE: Multiple routes matched code "${targetRouteCode}". Resolve duplicate route codes before importing.`);
+    }
+
+    if (routeRows && routeRows.length === 1) {
+      routeId = routeRows[0].id;
+      if (assignedWorkerId) {
+        const { error: routeUpdErr } = await supabase
           .from('routes')
           .update({ assigned_worker_id: assignedWorkerId })
           .eq('id', routeId);
+        if (routeUpdErr) {
+          throw new Error(`Failed to assign worker to route "${targetRouteCode}": ${routeUpdErr.message}`);
+        }
       }
     } else {
-      const { data: newRoute } = await supabase
+      const { data: newRoute, error: newRouteErr } = await supabase
         .from('routes')
         .insert({
-          code: picklist.routeCode || 'R-SAP',
+          code: targetRouteCode,
           name: picklist.routeName || 'SAP Imported Route',
           assigned_worker_id: assignedWorkerId || null,
           status: 'active',
         })
         .select('id')
         .single();
-      if (newRoute) routeId = newRoute.id;
+      if (newRouteErr || !newRoute) {
+        throw new Error(`Failed to create route "${targetRouteCode}": ${newRouteErr?.message || 'Unknown error'}`);
+      }
+      routeId = newRoute.id;
     }
-  } catch {
+  } catch (routeErr) {
     if (isMockMode()) {
-      const existingMock = mockStore.getRoutes().find((r) => r.code === picklist.routeCode);
+      const existingMock = mockStore.getRoutes().find((r) => r.code === targetRouteCode);
       if (existingMock) {
         routeId = existingMock.id;
         if (assignedWorkerId) {
@@ -109,13 +484,15 @@ export async function confirmImportToDatabase(
         }
       } else {
         const createdRoute = mockStore.saveRoute({
-          code: picklist.routeCode || 'R-SAP',
+          code: targetRouteCode,
           name: picklist.routeName || 'SAP Imported Route',
           assigned_worker_id: assignedWorkerId || null,
           status: 'active',
         });
         routeId = createdRoute.id;
       }
+    } else {
+      throw routeErr;
     }
   }
 
@@ -195,13 +572,18 @@ export async function confirmImportToDatabase(
     }
   }
 
+  const createdInvoiceIds: string[] = [];
+  const createdDeliveryIds: string[] = [];
+
+  try {
   // Stage 4B: Persist Page 1 load manifest to picklist_load_items
   if (picklistRecord?.id) {
     const manifestItems = (picklist.loadItems && picklist.loadItems.length > 0)
       ? picklist.loadItems
       : Array.from(
           picklist.items.reduce((acc, it) => {
-            if (it.sku && it.quantity > 0) {
+            const physicalQty = (it.quantity || 0) + (it.freeQuantity || 0);
+            if (it.sku && physicalQty > 0) {
               acc.set(it.sku, (acc.get(it.sku) || 0) + it.quantity);
             }
             return acc;
@@ -209,22 +591,19 @@ export async function confirmImportToDatabase(
         ).map(([sku, quantity]) => ({ sku, quantity }));
 
     for (const lItem of manifestItems) {
-      try {
-        let prod = await lookupProductBySku(lItem.sku);
-        if (!prod) {
-          const matchedItem = picklist.items.find((it) => it.sku === lItem.sku);
-          prod = await upsertProductBySku(lItem.sku, matchedItem?.productName || lItem.sku, 0, matchedItem?.rate || 0);
-        }
-        if (prod) {
-          await supabase.from('picklist_load_items').upsert({
-            picklist_id: picklistRecord.id,
-            product_id: prod.id,
-            sku: lItem.sku,
-            loaded_quantity: lItem.quantity,
-          }, { onConflict: 'picklist_id,product_id' });
-        }
-      } catch (loadErr) {
-        console.warn(`[IMPORT] Error saving picklist_load_item for ${lItem.sku}:`, loadErr);
+      const normSku = lItem.sku.trim().toUpperCase();
+      const prod = productCache.get(normSku) || await lookupProductBySku(normSku);
+      if (!prod || (!isMockMode() && !isValidProductUuid(prod.id))) {
+        throw new Error(`UNRESOLVED_SKU: Missing database UUID for load item SKU ${lItem.sku}`);
+      }
+      const { error: loadErr } = await supabase.from('picklist_load_items').upsert({
+        picklist_id: picklistRecord.id,
+        product_id: prod.id,
+        sku: lItem.sku,
+        loaded_quantity: lItem.quantity,
+      }, { onConflict: 'picklist_id,product_id' });
+      if (loadErr) {
+        throw new Error(`Failed saving picklist_load_item for ${lItem.sku}: ${loadErr.message}`);
       }
     }
   }
@@ -342,10 +721,11 @@ export async function confirmImportToDatabase(
             .select('id')
             .single();
 
-          if (invError) {
-            console.error(`[IMPORT] Error inserting invoice ${cleanInvNo}:`, invError.message);
+          if (invError || !invRecord) {
+            throw new Error(`Failed inserting invoice ${cleanInvNo}: ${invError?.message || 'Unknown error'}`);
           } else if (invRecord) {
             invoiceId = invRecord.id;
+            createdInvoiceIds.push(invRecord.id);
             for (const item of pair.invoice.items) {
               // Validate product before upserting to database
               const validationError = validateProductRow({
@@ -363,20 +743,16 @@ export async function confirmImportToDatabase(
               }
 
               const resolved = resolveCanonicalProductIdentity(item.sku, item.productName, item.rate || item.mrp);
-              const finalSku = resolved.isCanonical && resolved.canonicalSku ? resolved.canonicalSku : item.sku;
+              const finalSku = (resolved.isCanonical && resolved.canonicalSku ? resolved.canonicalSku : item.sku).trim().toUpperCase();
               const finalName = resolved.isCanonical && resolved.officialName ? resolved.officialName : item.productName;
 
-              // Lookup-first: find existing product by SKU, or create if validated
-              let product = await lookupProductBySku(finalSku);
-              if (product) {
-                console.log(`[IMPORT] Invoice item: SKU ${finalSku} → matched Product Master "${product.name}"`);
-              } else {
-                console.log(`[IMPORT] Invoice item: SKU ${finalSku} → not in master, creating new product "${finalName}"`);
-                product = await upsertProductBySku(finalSku, finalName, item.mrp, item.rate);
+              const product = productCache.get(finalSku) || await lookupProductBySku(finalSku);
+              if (!product || (!isMockMode() && !isValidProductUuid(product.id))) {
+                throw new Error(`UNRESOLVED_SKU: Missing database UUID for invoice item SKU ${finalSku}`);
               }
 
               // Store document-specific MRP/rate/free_quantity on the line item, NOT on the product master
-              await supabase.from('invoice_items').insert({
+              const { error: invItemErr } = await supabase.from('invoice_items').insert({
                 invoice_id: invoiceId,
                 product_id: product.id,
                 sku: finalSku,
@@ -388,12 +764,15 @@ export async function confirmImportToDatabase(
                 amount: item.amount,
                 tax_amount: item.taxAmount,
               });
+              if (invItemErr) {
+                throw new Error(`Failed inserting invoice_item ${finalSku} on ${cleanInvNo}: ${invItemErr.message}`);
+              }
             }
           }
         }
       } catch (invErr) {
         console.error(`[IMPORT] Error processing invoice ${pair.invoice.invoiceNumber}:`, invErr);
-        // Continue with other pairs — one failed invoice should not block the rest
+        throw invErr;
       }
     }
 
@@ -418,33 +797,28 @@ export async function confirmImportToDatabase(
         }
 
         const resolved = resolveCanonicalProductIdentity(item.sku, item.productName, item.rate);
-        const finalSku = resolved.isCanonical && resolved.canonicalSku ? resolved.canonicalSku : item.sku;
+        const finalSku = (resolved.isCanonical && resolved.canonicalSku ? resolved.canonicalSku : item.sku).trim().toUpperCase();
         const finalName = resolved.isCanonical && resolved.officialName ? resolved.officialName : item.productName;
 
-        // Lookup-first: find existing product by SKU, or create if validated
-        let product = await lookupProductBySku(finalSku);
-        if (product) {
-          console.log(`[IMPORT] Picklist item: SKU ${finalSku} → matched Product Master "${product.name}"`);
-        } else {
-          console.log(`[IMPORT] Picklist item: SKU ${finalSku} → not in master, creating new product "${finalName}"`);
-          product = await upsertProductBySku(finalSku, finalName, 0, item.rate);
+        const product = productCache.get(finalSku) || await lookupProductBySku(finalSku);
+        if (!product || (!isMockMode() && !isValidProductUuid(product.id))) {
+          throw new Error(`UNRESOLVED_SKU: Missing database UUID for picklist item SKU ${finalSku}`);
         }
 
         // Store document-specific rate/qty/free_quantity/amount on the line item
-        try {
-          await supabase.from('picklist_items').insert({
-            picklist_id: picklistRecord.id,
-            party_id: party.id,
-            product_id: product.id,
-            sku: finalSku,
-            product_name: finalName,
-            quantity: item.quantity,
-            free_quantity: item.freeQuantity || 0,
-            rate: item.rate,
-            amount: item.amount,
-          });
-        } catch {
-          // ignore
+        const { error: plItemErr } = await supabase.from('picklist_items').insert({
+          picklist_id: picklistRecord.id,
+          party_id: party.id,
+          product_id: product.id,
+          sku: finalSku,
+          product_name: finalName,
+          quantity: item.quantity,
+          free_quantity: item.freeQuantity || 0,
+          rate: item.rate,
+          amount: item.amount,
+        });
+        if (plItemErr) {
+          throw new Error(`Failed inserting picklist_item ${finalSku}: ${plItemErr.message}`);
         }
         if (isMockMode()) {
           mockStore.savePicklistItem({
@@ -554,34 +928,33 @@ export async function confirmImportToDatabase(
 
       for (const item of sourceItems) {
         const resolved = resolveCanonicalProductIdentity(item.sku, item.productName, item.rate);
-        const finalSku = resolved.isCanonical && resolved.canonicalSku ? resolved.canonicalSku : item.sku;
+        const finalSku = (resolved.isCanonical && resolved.canonicalSku ? resolved.canonicalSku : item.sku).trim().toUpperCase();
         const finalName = resolved.isCanonical && resolved.officialName ? resolved.officialName : item.productName;
 
-        let prod = await lookupProductBySku(finalSku);
-        if (!prod && resolved.isCanonical && finalSku) {
-          prod = await upsertProductBySku(finalSku, finalName, resolved.mrp || item.rate, item.rate);
+        const prod = productCache.get(finalSku) || await lookupProductBySku(finalSku);
+        if (!prod || (!isMockMode() && !isValidProductUuid(prod.id))) {
+          throw new Error(`UNRESOLVED_SKU: Missing database UUID for delivery item SKU ${finalSku}`);
         }
 
-        try {
-          await supabase.from('delivery_items').insert({
-            delivery_id: targetDelId,
-            product_id: prod?.id || null,
-            sku: finalSku,
-            product_name: finalName,
-            ordered_qty: item.quantity,
-            delivered_qty: 0,
-            delivered_free_qty: 0,
-            returned_qty: 0,
-            returned_free_qty: 0,
-            damaged_qty: 0,
-            damaged_free_qty: 0,
-            free_quantity: item.freeQuantity || 0,
-            rate: item.rate,
-            amount: item.amount,
-            ordered_amount: item.amount,
-          });
-        } catch {
-          // ignore
+        const { error: delItemErr } = await supabase.from('delivery_items').insert({
+          delivery_id: targetDelId,
+          product_id: prod.id,
+          sku: finalSku,
+          product_name: finalName,
+          ordered_qty: item.quantity,
+          delivered_qty: 0,
+          delivered_free_qty: 0,
+          returned_qty: 0,
+          returned_free_qty: 0,
+          damaged_qty: 0,
+          damaged_free_qty: 0,
+          free_quantity: item.freeQuantity || 0,
+          rate: item.rate,
+          amount: item.amount,
+          ordered_amount: item.amount,
+        });
+        if (delItemErr) {
+          throw new Error(`Failed inserting delivery_item ${finalSku}: ${delItemErr.message}`);
         }
         if (isMockMode() && targetDelId) {
           mockStore.saveDeliveryItem({
@@ -606,6 +979,15 @@ export async function confirmImportToDatabase(
     } else if (isExistingDelivery) {
       console.log(`[IMPORT] Delivery ${targetDelId} already exists — delivery_items insertion skipped.`);
     }
+    if (deliveryId && !isExistingDelivery) {
+      createdDeliveryIds.push(deliveryId);
+    }
+  }
+  } catch (persistErr) {
+    if (picklistRecord?.id) {
+      await cleanupPartialImport(picklistRecord.id, createdInvoiceIds, createdDeliveryIds);
+    }
+    throw persistErr;
   }
 
   // 4. Trigger Realtime Notifications for Admin and Worker
