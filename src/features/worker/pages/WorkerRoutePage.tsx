@@ -151,17 +151,23 @@ export function WorkerRoutePage() {
       const { data: payments = [] } = await supabase
         .from('payments')
         .select('*')
-        .eq('picklist_id', picklist.id)
-        .not('status', 'in', '("reversed","bounced")');
+        .or(`collected_picklist_id.eq.${picklist.id},and(collected_picklist_id.is.null,picklist_id.eq.${picklist.id})`)
+        .not('status', 'in', '("reversed","bounced","cancelled","rejected")');
 
       const cash = (payments || [])
-        .filter((p: any) => p.payment_mode === 'cash')
+        .filter((p: any) =>
+          p.payment_mode === 'cash' &&
+          (p.status === 'collected' || p.status === 'cleared') &&
+          (p.verification_status || 'not_required') !== 'rejected' &&
+          (p.collection_scope || 'unspecified') !== 'prior_outstanding' &&
+          (p.received_by_worker_id != null || (p.received_by_worker_id == null && p.recorded_by_user_id == null))
+        )
         .reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
       const upi = (payments || [])
-        .filter((p: any) => p.payment_mode === 'upi')
+        .filter((p: any) => p.payment_mode === 'upi' && (p.verification_status || 'not_required') !== 'rejected')
         .reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
       const cheque = (payments || [])
-        .filter((p: any) => p.payment_mode === 'cheque')
+        .filter((p: any) => p.payment_mode === 'cheque' && (p.status === 'pending' || p.status === 'cleared'))
         .reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
 
       const { data: dels = [] } = await supabase

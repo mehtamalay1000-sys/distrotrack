@@ -407,8 +407,8 @@ export function MasterWorkerMonitorPage() {
                       </div>
                       <div className="bg-slate-50 p-2.5 rounded-lg">
                         <div className="text-[11px] text-slate-500">Cash Handover Variance</div>
-                        <div className={`text-base font-bold tabular-nums ${workerProfitability.totals.cash_discrepancy !== 0 ? 'text-rose-600' : 'text-slate-900'}`}>
-                          {fmt(workerProfitability.totals.cash_discrepancy)}
+                        <div className={`text-base font-bold tabular-nums ${(workerProfitability.totals.cash_discrepancy ?? 0) !== 0 ? 'text-rose-600' : 'text-slate-900'}`}>
+                          {fmt(workerProfitability.totals.cash_discrepancy ?? 0)}
                         </div>
                       </div>
                     </div>
@@ -521,11 +521,11 @@ export function MasterWorkerMonitorPage() {
                               <td className="px-3 py-2 text-right tabular-nums text-rose-600">{fmt(r.approved_expenses)}</td>
                               <td className="px-3 py-2 text-right tabular-nums font-bold text-indigo-700">{fmt(r.contribution_before_cogs)}</td>
                               <td className="px-3 py-2 text-right tabular-nums text-slate-600">{fmt(r.expected_cash)}</td>
-                              <td className="px-3 py-2 text-right tabular-nums text-slate-900">{fmt(r.actual_cash_returned)}</td>
+                              <td className="px-3 py-2 text-right tabular-nums text-slate-900">{r.actual_cash_returned != null ? fmt(r.actual_cash_returned) : 'Not Declared'}</td>
                               <td className={`px-3 py-2 text-right tabular-nums font-bold ${
-                                r.cash_discrepancy !== 0 ? 'text-rose-600' : 'text-slate-400'
+                                r.cash_discrepancy != null && r.cash_discrepancy !== 0 ? 'text-rose-600' : 'text-slate-400'
                               }`}>
-                                {fmt(r.cash_discrepancy)}
+                                {r.cash_discrepancy != null ? fmt(r.cash_discrepancy) : '—'}
                               </td>
                               <td className="px-3 py-2 text-center whitespace-nowrap">
                                 <StatusChip status={r.financial_status || 'pending'} />

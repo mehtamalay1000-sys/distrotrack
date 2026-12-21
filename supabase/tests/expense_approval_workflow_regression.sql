@@ -24,6 +24,7 @@ DECLARE
     v_res jsonb;
     v_exp_id uuid;
     v_status text;
+    v_funding text;
     v_reimb text;
     v_pl_status text;
     v_pl_expenses numeric(12, 2);
@@ -73,15 +74,15 @@ BEGIN
         p_idempotency_key := 'exp_test_admin:' || v_route_id::text
     );
     v_exp_id := (v_res->>'expense_id')::uuid;
-    SELECT status, reimbursement_status INTO v_status, v_reimb FROM public.expenses WHERE id = v_exp_id;
+    SELECT status, funding_source, reimbursement_status INTO v_status, v_funding, v_reimb FROM public.expenses WHERE id = v_exp_id;
 
-    IF v_status = 'approved' AND v_reimb = 'unpaid' THEN
-        INSERT INTO _exp_results VALUES (1, 'Admin-created expense immediately approved (reimbursement unpaid)', 'PASS', format('status=%s, reimb=%s', v_status, v_reimb));
+    IF v_status = 'approved' AND v_funding = 'company_direct' AND v_reimb = 'not_applicable' THEN
+        INSERT INTO _exp_results VALUES (1, 'Admin-created company-funded expense immediately approved (reimbursement not_applicable)', 'PASS', format('status=%s, funding=%s, reimb=%s', v_status, v_funding, v_reimb));
     ELSE
-        INSERT INTO _exp_results VALUES (1, 'Admin-created expense immediately approved (reimbursement unpaid)', 'FAIL', format('status=%s, reimb=%s', v_status, v_reimb));
+        INSERT INTO _exp_results VALUES (1, 'Admin-created company-funded expense immediately approved (reimbursement not_applicable)', 'FAIL', format('status=%s, funding=%s, reimb=%s', v_status, v_funding, v_reimb));
     END IF;
 
-    -- TEST 2: Worker expense on assigned completed route auto-approves without reopening route & updates summary
+    -- TEST 2: Worker standalone expense on assigned completed route remains PENDING until Admin approval
     PERFORM set_config('request.jwt.claim.sub', v_worker1_uid::text, true);
     v_res := public.create_expense_with_idempotency(
         p_category := 'toll',
@@ -102,14 +103,13 @@ BEGIN
     SELECT COALESCE((public.get_financial_summary(CURRENT_DATE, CURRENT_DATE)->>'expenses')::numeric, 0)
     INTO v_summary_exp_after;
 
-    IF v_status = 'approved'
-       AND v_reimb = 'unpaid'
+    IF v_status = 'pending'
        AND v_pl_status = 'completed'
-       AND v_pl_expenses = 120
-       AND v_summary_exp_after = v_summary_exp_before + 370 THEN
-        INSERT INTO _exp_results VALUES (2, 'Worker completed-route expense auto-approved, route stays completed, summary updated', 'PASS', format('status=%s, reimb=%s, pl=%s, pl_exp=%s, delta=%s', v_status, v_reimb, v_pl_status, v_pl_expenses, v_summary_exp_after - v_summary_exp_before));
+       AND v_pl_expenses = 0
+       AND v_summary_exp_after = v_summary_exp_before + 250 THEN
+        INSERT INTO _exp_results VALUES (2, 'Worker standalone completed-route expense stays pending, no pre-approval deduction', 'PASS', format('status=%s, pl=%s, pl_exp=%s, delta=%s', v_status, v_pl_status, v_pl_expenses, v_summary_exp_after - v_summary_exp_before));
     ELSE
-        INSERT INTO _exp_results VALUES (2, 'Worker completed-route expense auto-approved, route stays completed, summary updated', 'FAIL', format('status=%s, reimb=%s, pl=%s, pl_exp=%s, delta=%s', v_status, v_reimb, v_pl_status, v_pl_expenses, v_summary_exp_after - v_summary_exp_before));
+        INSERT INTO _exp_results VALUES (2, 'Worker standalone completed-route expense stays pending, no pre-approval deduction', 'FAIL', format('status=%s, pl=%s, pl_exp=%s, delta=%s', v_status, v_pl_status, v_pl_expenses, v_summary_exp_after - v_summary_exp_before));
     END IF;
 
     -- TEST 3: Duplicate completed-route expense submission prevented
@@ -171,6 +171,16 @@ BEGIN
         INSERT INTO _exp_results VALUES (5, 'Worker expense on active route remains pending', 'PASS', 'status=pending');
     ELSE
         INSERT INTO _exp_results VALUES (5, 'Worker expense on active route remains pending', 'FAIL', 'status=' || COALESCE(v_status, 'NULL'));
+    END IF;
+
+    -- TEST 6: Personally funded expense (approved by Admin) creates unpaid reimbursement liability
+    PERFORM set_config('request.jwt.claim.sub', v_admin_uid::text, true);
+    v_res := public.approve_expense(v_exp_id, v_admin_uid::text, 'worker_personal');
+    SELECT status, funding_source, reimbursement_status INTO v_status, v_funding, v_reimb FROM public.expenses WHERE id = v_exp_id;
+    IF v_status = 'approved' AND v_funding = 'worker_personal' AND v_reimb = 'unpaid' THEN
+        INSERT INTO _exp_results VALUES (6, 'Personally funded approved expense sets reimbursement_status = unpaid', 'PASS', format('status=%s, funding=%s, reimb=%s', v_status, v_funding, v_reimb));
+    ELSE
+        INSERT INTO _exp_results VALUES (6, 'Personally funded approved expense sets reimbursement_status = unpaid', 'FAIL', format('status=%s, funding=%s, reimb=%s', v_status, v_funding, v_reimb));
     END IF;
 END $$;
 

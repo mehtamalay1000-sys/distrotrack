@@ -58,7 +58,7 @@ export function WorkerExpensesPage() {
     mutationFn: async (input: any) => {
       return await createExpense(input);
     },
-    onSuccess: (saved) => {
+    onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['worker-expenses'] });
       qc.invalidateQueries({ queryKey: ['expenses'] });
       qc.invalidateQueries({ queryKey: QK.masterOperations });
@@ -66,11 +66,7 @@ export function WorkerExpensesPage() {
       qc.invalidateQueries({ queryKey: QK.dashboardStats });
       qc.invalidateQueries({ queryKey: ['route-profitability'] });
       qc.invalidateQueries({ queryKey: QK.workerHistoryRpc(workerId) });
-      toast.success(
-        saved.status === 'approved'
-          ? 'Completed-route expense auto-approved (reimbursement unpaid)'
-          : 'Expense submitted for admin review'
-      );
+      toast.success('Expense submitted for Admin approval');
       setModalOpen(false);
       setForm({
         category: WORKER_CATEGORIES[0].value,
@@ -383,7 +379,7 @@ export function WorkerExpensesPage() {
               {completedRoutes.length > 0 && (
                 <div>
                   <label className="block text-xs font-semibold text-surface-700 dark:text-surface-300 mb-1">
-                    Completed Route (Optional — Auto-Approved)
+                    Completed Route (Optional — Pending Admin Approval)
                   </label>
                   <select
                     value={form.picklist_id}
@@ -401,9 +397,7 @@ export function WorkerExpensesPage() {
               )}
 
               <div className="p-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-100 dark:border-blue-900 text-[11px] text-blue-700 dark:text-blue-300">
-                {form.picklist_id
-                  ? '✓ Expenses claimed for your completed route are auto-approved into route totals without reopening the route. Reimbursement remains unpaid until settled.'
-                  : 'ℹ️ General expenses submitted by salesmen will be reviewed by the admin before affecting totals.'}
+                ℹ️ Every standalone expense submitted here remains pending until reviewed and approved by the Admin.
               </div>
 
               <div className="flex gap-2 pt-2">

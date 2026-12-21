@@ -192,7 +192,7 @@ export function ExpensesPage() {
   const approvedExpenses = expenses.filter((e) => e.status === 'approved');
   const totalApproved = approvedExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
   const totalApprovedCash = approvedExpenses
-    .filter((e) => e.payment_method === 'cash')
+    .filter((e) => e.payment_method === 'cash' && e.funding_source === 'route_cash')
     .reduce((sum, e) => sum + Number(e.amount || 0), 0);
   const totalApprovedNonCash = approvedExpenses
     .filter((e) => e.payment_method !== 'cash')

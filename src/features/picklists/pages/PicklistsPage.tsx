@@ -4,7 +4,8 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { ClipboardList, Search, FileUp, Eye, Trash2, CheckCircle2, AlertCircle, RotateCcw, DollarSign } from 'lucide-react';
 import { PageHeader, Button, Input, Modal, StatusBadge, EmptyState, LoadingState, ErrorState, Select } from '@/shared/ui';
-import { getPicklists, getPicklistDeletePreview, deletePicklistSessionAdmin, getPicklistResetPreview, resetRoutePaymentsAdmin, resetEntireRouteAdmin, updatePicklistStatus, assignPicklistWorker } from '../services/picklistService';
+import { getPicklists, getSafePicklistDeletePreview, safeDeleteOrResetPicklist, getPicklistResetPreview, resetRoutePaymentsAdmin, resetEntireRouteAdmin, updatePicklistStatus, assignPicklistWorker } from '../services/picklistService';
+import { useAuth } from '@/app/AuthProvider';
 import { getWorkers } from '@/features/workers/services/workerService';
 import { formatCurrency, formatDate } from '@/shared/utils/format';
 import { QK } from '@/lib/queryKeys';
@@ -13,11 +14,17 @@ import type { Picklist } from '@/lib/database.types';
 export function PicklistsPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const { issueSafeDeleteReauthToken } = useAuth();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [deletingPicklist, setDeletingPicklist] = useState<Picklist | null>(null);
   const [deleteReason, setDeleteReason] = useState('');
-  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deleteConfirmNumber, setDeleteConfirmNumber] = useState('');
+  const [deletePin, setDeletePin] = useState('');
+  const [deleteAckChecked, setDeleteAckChecked] = useState(false);
+  const [deleteIdemKey, setDeleteIdemKey] = useState('');
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [verifyingPin, setVerifyingPin] = useState(false);
   const [resettingSession, setResettingSession] = useState<{
     picklist: Picklist;
     mode: 'payments_only' | 'entire_route';
@@ -31,9 +38,9 @@ export function PicklistsPage() {
 
   const { data: workers = [] } = useQuery({ queryKey: ['workers'], queryFn: getWorkers });
 
-  const { data: deletePreview, isLoading: previewLoading } = useQuery({
-    queryKey: ['picklist-delete-preview', deletingPicklist?.id],
-    queryFn: () => (deletingPicklist ? getPicklistDeletePreview(deletingPicklist.id) : null),
+  const { data: deletePreview, isLoading: previewLoading, error: previewError } = useQuery({
+    queryKey: ['safe-picklist-delete-preview', deletingPicklist?.id],
+    queryFn: () => (deletingPicklist ? getSafePicklistDeletePreview(deletingPicklist.id) : null),
     enabled: !!deletingPicklist,
   });
 
@@ -71,25 +78,74 @@ export function PicklistsPage() {
   });
 
   const deleteMut = useMutation({
-    mutationFn: ({ id, reason }: { id: string; reason: string }) => deletePicklistSessionAdmin(id, reason),
+    mutationFn: async ({ id, confirmNumber, reason, pin, idemKey }: {
+      id: string;
+      confirmNumber: string;
+      reason: string;
+      pin: string;
+      idemKey: string;
+    }) => {
+      setDeleteError(null);
+      setVerifyingPin(true);
+      let reauthToken = '';
+      try {
+        const authCheck = await issueSafeDeleteReauthToken(id, pin);
+        if (!authCheck.token) {
+          throw new Error(authCheck.error || 'Admin/Master PIN verification failed.');
+        }
+        reauthToken = authCheck.token;
+      } finally {
+        setVerifyingPin(false);
+      }
+      return safeDeleteOrResetPicklist({
+        picklistId: id,
+        confirmPicklistNumber: confirmNumber,
+        reason,
+        reauthToken,
+        idempotencyKey: idemKey,
+        expectedMode: deletePreview?.mode === 'simple_delete' || deletePreview?.mode === 'reset_and_remove'
+          ? deletePreview.mode
+          : undefined,
+        expectedActivePaymentsAmount: deletePreview?.active_payments_amount,
+      });
+    },
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: QK.picklists });
       qc.invalidateQueries({ queryKey: QK.deliveries });
       qc.invalidateQueries({ queryKey: QK.payments });
       qc.invalidateQueries({ queryKey: QK.routes });
       qc.invalidateQueries({ queryKey: QK.parties });
+      qc.invalidateQueries({ queryKey: QK.routeProfitability });
       qc.invalidateQueries({ queryKey: QK.dashboardStats });
       qc.invalidateQueries({ queryKey: QK.workerTodayRouteAny });
+      qc.invalidateQueries({ queryKey: ['worker-route-deliveries'] });
+      qc.invalidateQueries({ queryKey: ['worker-payments'] });
       qc.invalidateQueries({ queryKey: QK.workerHistoryAny });
       qc.invalidateQueries({ queryKey: QK.masterOperations });
       qc.invalidateQueries({ queryKey: QK.masterAllWorkers });
-      toast.success(res.message || 'Picklist session deleted cleanly');
+      toast.success(res.message || 'Picklist session removed cleanly');
       setDeletingPicklist(null);
       setDeleteReason('');
-      setDeleteConfirmText('');
+      setDeleteConfirmNumber('');
+      setDeletePin('');
+      setDeleteAckChecked(false);
+      setDeleteError(null);
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      setDeleteError(e.message);
+      toast.error(e.message);
+    },
   });
+
+  function openSafeDeleteModal(pl: Picklist) {
+    setDeletingPicklist(pl);
+    setDeleteReason('');
+    setDeleteConfirmNumber('');
+    setDeletePin('');
+    setDeleteAckChecked(false);
+    setDeleteError(null);
+    setDeleteIdemKey(`safe-del-${pl.id}-${Date.now()}`);
+  }
 
   const statusMut = useMutation({
     mutationFn: ({ id, status }: { id: string; status: Picklist['status'] }) => updatePicklistStatus(id, status),
@@ -236,7 +292,7 @@ export function PicklistsPage() {
                     size="sm"
                     variant="danger"
                     icon={<Trash2 className="h-3.5 w-3.5" />}
-                    onClick={() => { setDeletingPicklist(pl); setDeleteReason(''); setDeleteConfirmText(''); }}
+                    onClick={() => openSafeDeleteModal(pl)}
                   >
                     Delete
                   </Button>
@@ -330,11 +386,7 @@ export function PicklistsPage() {
                         <RotateCcw className="h-4 w-4" />
                       </button>
                       <button
-                        onClick={() => {
-                          setDeletingPicklist(pl);
-                          setDeleteReason('');
-                          setDeleteConfirmText('');
-                        }}
+                        onClick={() => openSafeDeleteModal(pl)}
                         className="p-1 rounded hover:bg-danger-50 dark:hover:bg-danger-950/40 text-surface-400 hover:text-danger-600 dark:hover:text-danger-500"
                         title="Delete Picklist Session"
                       >
@@ -350,129 +402,212 @@ export function PicklistsPage() {
         </>
       )}
 
-      {/* Delete Picklist Session Confirmation Modal */}
+      {/* Smart Safe Picklist Delete / Reset & Remove Modal */}
       <Modal
         open={!!deletingPicklist}
         onClose={() => {
+          if (deleteMut.isPending || verifyingPin) return;
           setDeletingPicklist(null);
           setDeleteReason('');
-          setDeleteConfirmText('');
+          setDeleteConfirmNumber('');
+          setDeletePin('');
+          setDeleteAckChecked(false);
+          setDeleteError(null);
         }}
-        title="Delete Picklist Session — Unused Import Removal"
+        title={
+          deletePreview?.mode === 'reset_and_remove'
+            ? `Reset & Remove Picklist #${deletingPicklist?.picklist_number ?? ''}`
+            : `Safe Delete Picklist #${deletingPicklist?.picklist_number ?? ''}`
+        }
         footer={
           <>
             <Button
               variant="secondary"
+              disabled={deleteMut.isPending || verifyingPin}
               onClick={() => {
                 setDeletingPicklist(null);
                 setDeleteReason('');
-                setDeleteConfirmText('');
+                setDeleteConfirmNumber('');
+                setDeletePin('');
+                setDeleteAckChecked(false);
+                setDeleteError(null);
               }}
             >
               Cancel
             </Button>
             <Button
               variant="danger"
-              loading={deleteMut.isPending}
+              loading={deleteMut.isPending || verifyingPin}
               disabled={
-                deleteConfirmText.trim().toUpperCase() !== 'DELETE SESSION' ||
+                previewLoading ||
+                !deletePreview?.can_proceed ||
+                !deleteAckChecked ||
                 deleteReason.trim().length < 3 ||
+                deleteConfirmNumber.trim() !== (deletingPicklist?.picklist_number ?? '') ||
+                deletePin.trim().length < 4 ||
                 deleteMut.isPending ||
-                Boolean(deletePreview && !deletePreview.can_delete)
+                verifyingPin
               }
               onClick={() => {
-                if (deletingPicklist && deleteReason.trim().length >= 3 && deleteConfirmText.trim().toUpperCase() === 'DELETE SESSION') {
-                  deleteMut.mutate({ id: deletingPicklist.id, reason: deleteReason.trim() });
-                }
+                if (!deletingPicklist) return;
+                deleteMut.mutate({
+                  id: deletingPicklist.id,
+                  confirmNumber: deleteConfirmNumber.trim(),
+                  reason: deleteReason.trim(),
+                  pin: deletePin.trim(),
+                  idemKey: deleteIdemKey,
+                });
               }}
             >
-              Delete Picklist Session
+              {deletePreview?.mode === 'reset_and_remove'
+                ? 'Confirm Reset & Remove'
+                : 'Confirm Simple Delete'}
             </Button>
           </>
         }
       >
         {deletingPicklist && (
-          <div className="space-y-4 text-xs">
-            <div className="p-3.5 rounded-xl bg-danger-50 dark:bg-danger-950/40 border border-danger-200 dark:border-danger-800 flex items-start gap-2.5">
-              <AlertCircle className="h-5 w-5 text-danger-600 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <div className="font-bold text-sm text-danger-900 dark:text-danger-200">
-                  Delete Picklist Session #{deletingPicklist.picklist_number}?
-                </div>
-                <p className="text-danger-800 dark:text-danger-300">
-                  Removes only imported records belonging exclusively to this picklist session so the SAP PDFs can be cleanly re-imported.
-                </p>
-                <p className="font-semibold text-emerald-700 dark:text-emerald-400">
-                  ✓ Preserves Master Route, Assigned Worker, Party Masters, Product Master, unrelated balances, and other picklist sessions.
-                </p>
+          <div className="space-y-3.5 text-xs">
+            {/* Header Summary */}
+            <div className="p-3 rounded-xl bg-surface-50 dark:bg-surface-900/50 border border-surface-200 dark:border-surface-700 space-y-1.5">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <span className="font-bold text-sm text-surface-900 dark:text-white">
+                  #{deletePreview?.picklist_number || deletingPicklist.picklist_number}
+                </span>
+                {deletePreview && (
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                      deletePreview.mode === 'simple_delete'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : deletePreview.mode === 'reset_and_remove'
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-danger-100 text-danger-800'
+                    }`}
+                  >
+                    {deletePreview.mode === 'simple_delete'
+                      ? 'Simple Delete'
+                      : deletePreview.mode === 'reset_and_remove'
+                        ? 'Reset & Remove'
+                        : 'Blocked'}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-surface-600 dark:text-surface-400">
+                <div>Route: <span className="font-semibold text-surface-900 dark:text-surface-100">{deletePreview?.route_name || deletingPicklist.route?.name || '—'}</span></div>
+                <div>Worker: <span className="font-semibold text-surface-900 dark:text-surface-100">{deletePreview?.worker_name || deletingPicklist.worker?.name || '—'}</span></div>
+                <div>Date: <span className="font-semibold text-surface-900 dark:text-surface-100">{formatDate(deletePreview?.date || deletingPicklist.date)}</span></div>
+                <div>Total Billing: <span className="font-semibold text-surface-900 dark:text-surface-100">{formatCurrency(deletePreview?.total_amount ?? deletingPicklist.total_amount ?? 0)}</span></div>
               </div>
             </div>
 
+            {previewError && (
+              <div className="p-3 rounded-xl bg-danger-50 border border-danger-200 text-danger-800">
+                {(previewError as Error).message}
+              </div>
+            )}
+
             {deletePreview?.block_reason && (
-              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 flex items-start gap-2">
+              <div className="p-3 rounded-xl bg-danger-50 dark:bg-danger-950/40 border border-danger-200 dark:border-danger-800 text-danger-800 dark:text-danger-300 flex items-start gap-2">
                 <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
                 <span>{deletePreview.block_reason}</span>
               </div>
             )}
 
-            <div className="border border-surface-200 dark:border-surface-700 rounded-xl overflow-hidden bg-surface-50 dark:bg-surface-900/50">
-              <div className="px-3 py-2 bg-surface-100 dark:bg-surface-800/80 border-b border-surface-200 dark:border-surface-700 font-bold text-surface-800 dark:text-surface-200">
-                Session Records To Be Removed:
+            {deleteError && (
+              <div className="p-3 rounded-xl bg-danger-50 border border-danger-200 text-danger-800 flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{deleteError}</span>
               </div>
-              {previewLoading ? (
-                <div className="py-4 text-center text-surface-500">Checking session eligibility...</div>
-              ) : (
-                <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 p-3 text-[11px]">
+            )}
+
+            {previewLoading ? (
+              <div className="py-4 text-center text-surface-500">Analyzing picklist dependencies and financial safety...</div>
+            ) : deletePreview ? (
+              <div className="border border-surface-200 dark:border-surface-700 rounded-xl overflow-hidden bg-surface-50 dark:bg-surface-900/50">
+                <div className="px-3 py-2 bg-surface-100 dark:bg-surface-800/80 border-b border-surface-200 dark:border-surface-700 font-bold text-surface-800 dark:text-surface-200">
+                  Impact Preview
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 p-3 text-[11px]">
                   <div className="flex justify-between border-b border-surface-100 dark:border-surface-800 pb-1">
-                    <span className="text-surface-600 dark:text-surface-400">Picklist:</span>
-                    <span className="font-bold">1 ({deletePreview?.picklist_number || deletingPicklist.picklist_number})</span>
+                    <span className="text-surface-600 dark:text-surface-400">Deliveries / Invoices:</span>
+                    <span className="font-bold">{deletePreview.deliveries_count} / {deletePreview.invoices_count}</span>
                   </div>
                   <div className="flex justify-between border-b border-surface-100 dark:border-surface-800 pb-1">
-                    <span className="text-surface-600 dark:text-surface-400">Invoices / Items:</span>
-                    <span className="font-bold">{deletePreview?.invoices ?? 0} / {deletePreview?.invoice_items ?? 0}</span>
+                    <span className="text-surface-600 dark:text-surface-400">Affected Parties:</span>
+                    <span className="font-bold">{deletePreview.affected_parties_count}</span>
                   </div>
                   <div className="flex justify-between border-b border-surface-100 dark:border-surface-800 pb-1">
-                    <span className="text-surface-600 dark:text-surface-400">Deliveries / Items:</span>
-                    <span className="font-bold">{deletePreview?.deliveries ?? 0} / {deletePreview?.delivery_items ?? 0}</span>
+                    <span className="text-surface-600 dark:text-surface-400">Cash Payments:</span>
+                    <span className="font-bold">{deletePreview.payment_breakdown.cash.count} ({formatCurrency(deletePreview.payment_breakdown.cash.amount)})</span>
                   </div>
                   <div className="flex justify-between border-b border-surface-100 dark:border-surface-800 pb-1">
-                    <span className="text-surface-600 dark:text-surface-400">Load / Picklist Lines:</span>
-                    <span className="font-bold">{deletePreview?.load_items ?? 0} / {deletePreview?.picklist_items ?? 0}</span>
+                    <span className="text-surface-600 dark:text-surface-400">UPI / Cheque:</span>
+                    <span className="font-bold">
+                      {deletePreview.payment_breakdown.upi.count} ({formatCurrency(deletePreview.payment_breakdown.upi.amount)}) / {deletePreview.payment_breakdown.cheque.count} ({formatCurrency(deletePreview.payment_breakdown.cheque.amount)})
+                    </span>
                   </div>
                   <div className="flex justify-between border-b border-surface-100 dark:border-surface-800 pb-1">
-                    <span className="text-surface-600 dark:text-surface-400">Payments / Ledger:</span>
-                    <span className="font-bold">{deletePreview?.payments ?? 0} / {deletePreview?.financial_records ?? 0}</span>
+                    <span className="text-surface-600 dark:text-surface-400">Outstanding Impact:</span>
+                    <span className="font-bold">{formatCurrency(deletePreview.outstanding_balance_impact)}</span>
                   </div>
                   <div className="flex justify-between border-b border-surface-100 dark:border-surface-800 pb-1">
-                    <span className="text-surface-600 dark:text-surface-400">Expenses / Movements:</span>
-                    <span className="font-bold">{deletePreview?.expenses ?? 0} / {deletePreview?.inventory_movements ?? 0}</span>
+                    <span className="text-surface-600 dark:text-surface-400">Stock Movements / Expenses:</span>
+                    <span className="font-bold">{deletePreview.inventory_movements_count} removed / {deletePreview.expenses_count} preserved</span>
                   </div>
                 </div>
-              )}
-            </div>
+              </div>
+            ) : null}
 
-            <div className="space-y-2.5 pt-1">
-              <div className="space-y-1">
-                <label className="block font-semibold text-surface-800 dark:text-surface-200">
-                  Correction / deletion reason <span className="text-danger-600">*</span>
+            {deletePreview?.can_proceed && (
+              <div className="space-y-2.5 pt-1">
+                <div className="space-y-1">
+                  <label className="block font-semibold text-surface-800 dark:text-surface-200">
+                    Correction / deletion reason <span className="text-danger-600">*</span>
+                  </label>
+                  <Input
+                    value={deleteReason}
+                    onChange={(e) => setDeleteReason(e.target.value)}
+                    placeholder="e.g. Incorrectly imported picklist — re-importing corrected SAP PDFs"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <label className="block font-semibold text-surface-800 dark:text-surface-200">
+                      Type <span className="font-mono font-bold text-danger-600 select-all">{deletingPicklist.picklist_number}</span> to confirm:
+                    </label>
+                    <Input
+                      value={deleteConfirmNumber}
+                      onChange={(e) => setDeleteConfirmNumber(e.target.value)}
+                      placeholder={deletingPicklist.picklist_number}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block font-semibold text-surface-800 dark:text-surface-200">
+                      Admin / Master PIN <span className="text-danger-600">*</span>
+                    </label>
+                    <Input
+                      type="password"
+                      inputMode="numeric"
+                      autoComplete="current-password"
+                      value={deletePin}
+                      onChange={(e) => setDeletePin(e.target.value)}
+                      placeholder="Enter your PIN"
+                    />
+                  </div>
+                </div>
+                <label className="flex items-start gap-2 cursor-pointer select-none pt-1">
+                  <input
+                    type="checkbox"
+                    checked={deleteAckChecked}
+                    onChange={(e) => setDeleteAckChecked(e.target.checked)}
+                    className="mt-0.5 rounded border-surface-300 text-danger-600 focus:ring-danger-500"
+                  />
+                  <span className="text-[11px] text-surface-700 dark:text-surface-300">
+                    I confirm this session should be removed/archived, eligible payments &amp; ledger entries reversed, and original SAP numbers freed for re-import.
+                  </span>
                 </label>
-                <Input
-                  value={deleteReason}
-                  onChange={(e) => setDeleteReason(e.target.value)}
-                  placeholder="e.g. Incorrectly imported picklist — re-importing corrected SAP PDFs"
-                />
               </div>
-              <div className="space-y-1">
-                <label className="block font-semibold text-surface-800 dark:text-surface-200">
-                  Type <span className="font-mono font-bold text-danger-600 dark:text-danger-400 select-all">DELETE SESSION</span> to confirm:
-                </label>
-                <Input
-                  value={deleteConfirmText}
-                  onChange={(e) => setDeleteConfirmText(e.target.value)}
-                  placeholder="DELETE SESSION"
-                />
-              </div>
-            </div>
+            )}
           </div>
         )}
       </Modal>

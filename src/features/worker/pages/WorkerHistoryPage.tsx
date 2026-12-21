@@ -170,7 +170,7 @@ export function WorkerHistoryPage() {
                       </div>
                       <div className="p-2 border-l border-surface-100 dark:border-surface-700">
                         <div className="font-bold text-surface-900 dark:text-white">
-                          {formatCurrency(r.actual_cash_returned > 0 ? r.actual_cash_returned : r.expected_cash)}
+                          {r.actual_cash_returned != null ? formatCurrency(r.actual_cash_returned) : 'Not Declared'}
                         </div>
                         <div className="text-[8px] uppercase text-surface-400">Handover</div>
                       </div>

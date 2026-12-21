@@ -810,7 +810,7 @@ export async function getMasterPicklists(range: DateRange) {
     .gte('date', range.from)
     .lte('date', range.to)
     .order('date', { ascending: false });
-  return data ?? [];
+  return (data ?? []).filter((p: any) => !/__ARCH_\d{14}$/.test(p.picklist_number || ''));
 }
 
 export async function getMasterDeliveries(range: DateRange) {
@@ -820,7 +820,7 @@ export async function getMasterDeliveries(range: DateRange) {
     .gte('delivery_date', range.from)
     .lte('delivery_date', range.to)
     .order('delivery_date', { ascending: false });
-  return data ?? [];
+  return (data ?? []).filter((p: any) => !/__ARCH_\d{14}$/.test(p.picklist_number || ''));
 }
 
 export async function getMasterPayments(range: DateRange) {
@@ -862,7 +862,7 @@ export async function getMasterParties() {
     .from('parties')
     .select('*, route:routes(name, code)')
     .order('name');
-  return data ?? [];
+  return (data ?? []).filter((p: any) => !/__ARCH_\d{14}$/.test(p.picklist_number || ''));
 }
 
 export async function getMasterProducts() {
@@ -870,7 +870,7 @@ export async function getMasterProducts() {
     .from('products')
     .select('*')
     .order('name');
-  return data ?? [];
+  return (data ?? []).filter((p: any) => !/__ARCH_\d{14}$/.test(p.picklist_number || ''));
 }
 
 // ── Master Exceptions Deck ───────────────────────────────────────
@@ -944,7 +944,7 @@ export async function getMasterExceptions(range: DateRange): Promise<MasterExcep
     const [picklistsRes, paymentsRes, expensesRes, movementsRes] = await Promise.all([
       supabase
         .from('picklists')
-        .select('id, picklist_number, date, cash_discrepancy, expected_cash, actual_cash_returned, financial_reconciliation_status, status, route:routes(name), worker:workers!picklists_worker_id_fkey(name)')
+        .select('id, picklist_number, date, cash_discrepancy, expected_cash, net_cash_deposit, actual_cash_returned, financial_reconciliation_status, status, route:routes(name), worker:workers!picklists_worker_id_fkey(name)')
         .gte('date', range.from)
         .lte('date', range.to),
       supabase
@@ -967,11 +967,13 @@ export async function getMasterExceptions(range: DateRange): Promise<MasterExcep
         .limit(50),
     ]);
 
-    const allPicklists = picklistsRes.data ?? [];
+    const allPicklists = (picklistsRes.data ?? []).filter(
+      (p: any) => !/__ARCH_\d{14}$/.test(p.picklist_number || '')
+    );
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const discrepantPicklists = allPicklists.filter(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (p: any) => (p.cash_discrepancy != null && Number(p.cash_discrepancy) !== 0) || p.financial_reconciliation_status === 'discrepancy'
+      (p: any) => p.cash_discrepancy != null && Math.abs(Number(p.cash_discrepancy)) > 0.01
     );
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -983,7 +985,7 @@ export async function getMasterExceptions(range: DateRange): Promise<MasterExcep
       routeName: (p.route as any)?.name ?? '—',
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       workerName: (p.worker as any)?.name ?? '—',
-      expectedCash: Number(p.expected_cash ?? 0),
+      expectedCash: Number(p.net_cash_deposit ?? p.expected_cash ?? 0),
       actualCash: Number(p.actual_cash_returned ?? 0),
       discrepancy: Number(p.cash_discrepancy ?? 0),
       status: p.financial_reconciliation_status ?? 'pending',
@@ -2175,7 +2177,9 @@ export async function getPendingRouteReconciliations() {
       .select('id, picklist_id, sku, product_name, required_quantity, recorded_warehouse_stock, shortage_quantity, notes, created_at')
       .eq('status', 'open');
 
-    return (picklists || []).map((pl: any) => ({
+    return (picklists || [])
+      .filter((pl: any) => !/__ARCH_\d{14}$/.test(pl.picklist_number || ''))
+      .map((pl: any) => ({
       ...pl,
       workerName: pl.worker?.name ?? 'Unknown Worker',
       routeName: pl.route?.name ?? 'Unknown Route',

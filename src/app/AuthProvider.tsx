@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState, useCallback, type ReactNode } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
-import { supabase } from '@/lib/supabase';
+import { supabase, activeSupabaseUrl, activeSupabaseAnonKey } from '@/lib/supabase';
 import { queryClient } from '@/app/queryClient';
 import type { Profile, UserRole, Worker, PinUser } from '@/lib/database.types';
 
@@ -17,6 +17,7 @@ interface AuthState {
   signUp: (email: string, password: string, fullName: string) => Promise<{ error: string | null }>;
   // PIN-based auth
   signInWithPin: (userId: string, pin: string, role: UserRole) => Promise<{ error: string | null }>;
+  issueSafeDeleteReauthToken: (picklistId: string, pin: string) => Promise<{ token: string | null; error: string | null }>;
   getAvailableWorkers: () => Promise<Pick<Worker, 'id' | 'name' | 'phone'>[]>;
   getAvailableAdmins: () => Promise<Pick<PinUser, 'id' | 'name' | 'phone'>[]>;
   signOut: () => Promise<void>;
@@ -181,7 +182,56 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return { error: 'Please enter your PIN.' };
         }
 
-        // ── 1. MASTER LOGIN ─────────────────────────────────────────
+        // ── 0. RATE-LIMITED EDGE FUNCTION GATEWAY (071 staging compatibility) ──
+        if (activeSupabaseUrl && activeSupabaseAnonKey) {
+          try {
+            const fnResp = await fetch(`${activeSupabaseUrl}/functions/v1/pin-login`, {
+              method: 'POST',
+              headers: {
+                apikey: activeSupabaseAnonKey,
+                Authorization: `Bearer ${activeSupabaseAnonKey}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ role, actorId: userId, pin: cleanPin }),
+            });
+
+            if (fnResp.status !== 404) {
+              const fnBody = (await fnResp.json().catch(() => ({}))) as {
+                session?: { access_token?: string; refresh_token?: string };
+                user?: User;
+                error?: string;
+              };
+              if (!fnResp.ok || !fnBody?.session?.access_token || !fnBody?.session?.refresh_token) {
+                return { error: fnBody?.error || 'Incorrect PIN. Please try again.' };
+              }
+              const { data: setData, error: setErr } = await supabase.auth.setSession({
+                access_token: fnBody.session.access_token,
+                refresh_token: fnBody.session.refresh_token,
+              });
+              if (setErr) {
+                return { error: setErr.message };
+              }
+              const activeSession = setData.session ?? (fnBody.session as Session);
+              const activeUser = setData.user ?? fnBody.user;
+              if (!activeUser) {
+                await supabase.auth.signOut();
+                return { error: 'Authentication failed.' };
+              }
+              const prof = await fetchProfileForUser(activeUser);
+              if (!prof) {
+                await supabase.auth.signOut();
+                return { error: 'Account is disabled or profile authorization failed.' };
+              }
+              setSession(activeSession);
+              setProfile(prof);
+              return { error: null };
+            }
+          } catch {
+            // Only fall through if Edge Function endpoint is absent (069 production baseline)
+          }
+        }
+
+        // ── 1. MASTER LOGIN (069 fallback) ──────────────────────────
         // Authenticates against GoTrue with Master credentials + rate limit check
         if (role === 'master') {
           const { error: rateErr } = await supabase.rpc('check_pin_rate_limit', {
@@ -387,6 +437,82 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  const issueSafeDeleteReauthToken = useCallback(
+    async (picklistId: string, pin: string): Promise<{ token: string | null; error: string | null }> => {
+      const cleanPin = String(pin ?? '').trim();
+      if (!cleanPin) {
+        return { token: null, error: 'Please enter your Admin/Master PIN.' };
+      }
+      if (!profile || (profile.role !== 'owner' && profile.role !== 'master')) {
+        return { token: null, error: 'Only Admin or Master may authorize this action.' };
+      }
+
+      const actorId = profile.pin_user_id || profile.id;
+
+      // 1. Try rate-limited Edge Function gateway (071 staging) via raw fetch so active session is NEVER replaced
+      if (activeSupabaseUrl && activeSupabaseAnonKey) {
+        try {
+          const fnResp = await fetch(`${activeSupabaseUrl}/functions/v1/pin-login`, {
+            method: 'POST',
+            headers: {
+              apikey: activeSupabaseAnonKey,
+              Authorization: `Bearer ${activeSupabaseAnonKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ role: profile.role, actorId, pin: cleanPin }),
+          });
+
+          if (fnResp.status !== 404) {
+            const fnBody = (await fnResp.json().catch(() => ({}))) as {
+              session?: { access_token?: string };
+              error?: string;
+            };
+            if (!fnResp.ok || !fnBody?.session?.access_token) {
+              return { token: null, error: fnBody?.error || 'PIN verification failed.' };
+            }
+
+            // Mint single-use DB re-auth token bound to the pin-login audit row (p_via_gateway=true)
+            const rpcResp = await fetch(`${activeSupabaseUrl}/rest/v1/rpc/issue_safe_delete_reauth_token`, {
+              method: 'POST',
+              headers: {
+                apikey: activeSupabaseAnonKey,
+                Authorization: `Bearer ${fnBody.session.access_token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ p_picklist_id: picklistId, p_pin: null, p_via_gateway: true }),
+            });
+            const rpcData = (await rpcResp.json().catch(() => null)) as {
+              ok?: boolean;
+              token?: string;
+              error?: string;
+              message?: string;
+            } | null;
+            if (!rpcResp.ok || !rpcData?.ok || !rpcData.token) {
+              return { token: null, error: rpcData?.error || rpcData?.message || 'Failed to issue server re-auth token.' };
+            }
+            return { token: rpcData.token, error: null };
+          }
+        } catch {
+          // Network/unreachable check only when Edge Function endpoint is absent; auth errors above already returned
+        }
+      }
+
+      // 2. 069 production baseline: server-side PIN verification & single-use token issuance in PostgreSQL
+      const { data, error } = await (supabase.rpc as any)('issue_safe_delete_reauth_token', {
+        p_picklist_id: picklistId,
+        p_pin: cleanPin,
+        p_via_gateway: false,
+      });
+
+      const res = data as { ok?: boolean; token?: string; error?: string } | null;
+      if (error || !res?.ok || !res.token) {
+        return { token: null, error: error?.message || res?.error || 'Incorrect PIN. Please try again.' };
+      }
+      return { token: res.token, error: null };
+    },
+    [profile]
+  );
+
   // ── Sign out ───────────────────────────────────────────────────
 
   const signOut = async () => {
@@ -422,6 +548,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         signIn,
         signUp,
         signInWithPin,
+        issueSafeDeleteReauthToken,
         getAvailableWorkers,
         getAvailableAdmins,
         signOut,

@@ -19,6 +19,7 @@ const supabaseUrl = (metaEnv?.VITE_SUPABASE_URL || (typeof process !== 'undefine
 const supabaseAnonKey = (metaEnv?.VITE_SUPABASE_ANON_KEY || (typeof process !== 'undefined' ? process.env?.VITE_SUPABASE_ANON_KEY : '') || '') as string;
 
 export const activeSupabaseUrl = supabaseUrl;
+export const activeSupabaseAnonKey = supabaseAnonKey;
 export const activeSupabaseProjectRef = (() => {
   const m = supabaseUrl.match(/^https:\/\/([a-z0-9-]+)\.supabase\.co/i);
   return m ? m[1] : '';
