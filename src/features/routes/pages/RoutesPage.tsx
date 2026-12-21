@@ -234,15 +234,30 @@ export function RoutesPage() {
   const archivedRoutes = filtered.filter((r) => r.status === 'archived');
 
   // Operational trips derived strictly from actual picklists (independent by picklist ID & date)
+  const getTripRouteMeta = (pl: typeof picklists[number]) => {
+    const linkedRoute = routes.find((r) => r.id === pl.route_id || r.code === pl.route?.code);
+    let sapRaw: { routeCode?: string; routeName?: string; isCombinedRoute?: boolean } | null = null;
+    if (pl.sap_raw_data) {
+      try {
+        sapRaw = typeof pl.sap_raw_data === 'string' ? JSON.parse(pl.sap_raw_data) : (pl.sap_raw_data as any);
+      } catch {
+        sapRaw = null;
+      }
+    }
+    const displayCode = sapRaw?.routeCode || linkedRoute?.code || pl.route?.code || '';
+    const displayName = sapRaw?.routeName || linkedRoute?.name || pl.route?.name || 'SAP Route Trip';
+    return { linkedRoute, displayCode, displayName };
+  };
+
   const tripSearch = search.trim().toLowerCase();
   const filteredTrips = picklists.filter((pl) => {
     if (!tripSearch) return true;
-    const linkedRoute = routes.find((r) => r.id === pl.route_id || r.code === pl.route?.code);
+    const { displayCode, displayName } = getTripRouteMeta(pl);
     return (
       pl.picklist_number.toLowerCase().includes(tripSearch) ||
       (pl.date || '').toLowerCase().includes(tripSearch) ||
-      (linkedRoute?.name || pl.route?.name || '').toLowerCase().includes(tripSearch) ||
-      (linkedRoute?.code || pl.route?.code || '').toLowerCase().includes(tripSearch)
+      displayName.toLowerCase().includes(tripSearch) ||
+      displayCode.toLowerCase().includes(tripSearch)
     );
   });
 
@@ -399,7 +414,7 @@ export function RoutesPage() {
         ) : (
           <div className="space-y-4">
             {visibleTrips.map((pl) => {
-              const linkedRoute = routes.find((r) => r.id === pl.route_id || r.code === pl.route?.code);
+              const { linkedRoute, displayCode, displayName } = getTripRouteMeta(pl);
               const tripDeliveries = deliveries.filter((d) => d.picklist_id === pl.id);
               const doneCount = tripDeliveries.filter((d) =>
                 ['delivered', 'partial', 'refused', 'failed', 'cancelled'].includes(d.status)
@@ -417,13 +432,13 @@ export function RoutesPage() {
                         <span className="font-mono text-xs bg-primary-100 dark:bg-primary-950/60 text-primary-700 dark:text-primary-300 px-2 py-0.5 rounded font-bold">
                           {pl.picklist_number}
                         </span>
-                        {linkedRoute?.code && (
+                        {displayCode && (
                           <span className="font-mono text-xs bg-surface-100 dark:bg-surface-700 text-surface-700 dark:text-surface-200 px-2 py-0.5 rounded font-semibold">
-                            {linkedRoute.code}
+                            {displayCode}
                           </span>
                         )}
                         <h3 className="font-semibold text-base text-surface-900 dark:text-white truncate">
-                          {linkedRoute?.name || pl.route?.name || 'SAP Route Trip'}
+                          {displayName}
                         </h3>
                         <StatusBadge status={pl.status} />
                       </div>
