@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { QK } from '@/lib/queryKeys';
 import { toast } from 'sonner';
@@ -8,7 +9,7 @@ import { getRoutes, createRoute, updateRoute, deleteRoute, archiveRoute, unarchi
 import { getWorkers } from '@/features/workers/services/workerService';
 import { getParties } from '@/features/parties/services/partyService';
 import { getDeliveries } from '@/features/deliveries/services/deliveryService';
-import { getPicklists } from '@/features/picklists/services/picklistService';
+import { getPicklists, isArchivedPicklistNumber } from '@/features/picklists/services/picklistService';
 import { getPayments, markDeliveryCredit } from '@/features/payments/services/paymentService';
 import { getRouteProfitability } from '@/features/expenses/services/expenseService';
 import { supabase, isMockMode } from '@/lib/supabase';
@@ -32,6 +33,7 @@ export function RoutesPage() {
   const [expandedRouteId, setExpandedRouteId] = useState<string | null>(null);
   const [showCompleted, setShowCompleted] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'active' | 'completed' | 'archived' | 'all'>('active');
+  const [viewMode, setViewMode] = useState<'trips' | 'master'>('trips');
   const [form, setForm] = useState({ name: '', code: '', description: '', assigned_worker_id: '' });
 
   const { data: routes = [], isLoading: rLoading, error } = useQuery({ queryKey: ['routes'], queryFn: getRoutes });
@@ -231,6 +233,43 @@ export function RoutesPage() {
   const completedRoutes = filtered.filter((r) => r.status === 'completed');
   const archivedRoutes = filtered.filter((r) => r.status === 'archived');
 
+  // Operational trips derived strictly from actual picklists (independent by picklist ID & date)
+  const tripSearch = search.trim().toLowerCase();
+  const filteredTrips = picklists.filter((pl) => {
+    if (!tripSearch) return true;
+    const linkedRoute = routes.find((r) => r.id === pl.route_id || r.code === pl.route?.code);
+    return (
+      pl.picklist_number.toLowerCase().includes(tripSearch) ||
+      (pl.date || '').toLowerCase().includes(tripSearch) ||
+      (linkedRoute?.name || pl.route?.name || '').toLowerCase().includes(tripSearch) ||
+      (linkedRoute?.code || pl.route?.code || '').toLowerCase().includes(tripSearch)
+    );
+  });
+
+  const archivedTrips = filteredTrips.filter((pl) => {
+    const linkedRoute = routes.find((r) => r.id === pl.route_id || r.code === pl.route?.code);
+    return isArchivedPicklistNumber(pl.picklist_number) || linkedRoute?.status === 'archived';
+  });
+  const completedTrips = filteredTrips.filter((pl) => {
+    const linkedRoute = routes.find((r) => r.id === pl.route_id || r.code === pl.route?.code);
+    const isArch = isArchivedPicklistNumber(pl.picklist_number) || linkedRoute?.status === 'archived';
+    return !isArch && pl.status === 'completed';
+  });
+  const activeTrips = filteredTrips.filter((pl) => {
+    const linkedRoute = routes.find((r) => r.id === pl.route_id || r.code === pl.route?.code);
+    const isArch = isArchivedPicklistNumber(pl.picklist_number) || linkedRoute?.status === 'archived';
+    return !isArch && pl.status !== 'completed';
+  });
+
+  const visibleTrips =
+    statusFilter === 'active'
+      ? activeTrips
+      : statusFilter === 'completed'
+      ? completedTrips
+      : statusFilter === 'archived'
+      ? archivedTrips
+      : filteredTrips;
+
   function openCreate() {
     setEditing(null);
     setForm({ name: '', code: '', description: '', assigned_worker_id: '' });
@@ -271,7 +310,14 @@ export function RoutesPage() {
         title="Route Management"
         description="View imported SAP routes, party orders, product breakdowns, payment modes, and complete deliveries"
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant={viewMode === 'master' ? 'primary' : 'outline'}
+              icon={<Settings2 className="h-4 w-4" />}
+              onClick={() => setViewMode((m) => (m === 'trips' ? 'master' : 'trips'))}
+            >
+              {viewMode === 'master' ? 'Back to Operational Trips' : `Route Master (${routes.length})`}
+            </Button>
             <Button
               variant="outline"
               icon={<RefreshCw className="h-4 w-4" />}
@@ -293,7 +339,7 @@ export function RoutesPage() {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-surface-400" />
             <input
               type="text"
-              placeholder="Search route code or name…"
+              placeholder={viewMode === 'trips' ? 'Search picklist, route, or date…' : 'Search route code or name…'}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full h-9 pl-9 pr-3 text-sm border border-surface-300 dark:border-surface-600 rounded-lg bg-white dark:bg-surface-800 text-surface-900 dark:text-surface-100 placeholder:text-surface-400 focus:outline-none focus:ring-2 focus:ring-primary-500/40 focus:ring-offset-1 dark:focus:ring-offset-surface-900"
@@ -307,30 +353,97 @@ export function RoutesPage() {
             onClick={() => setStatusFilter('active')}
             className={`px-3 py-1.5 rounded-md transition-all ${statusFilter === 'active' ? 'bg-white dark:bg-surface-700 text-primary-600 dark:text-primary-400 shadow-xs font-bold' : 'text-surface-600 dark:text-surface-400 hover:text-surface-900 dark:hover:text-surface-200'}`}
           >
-            Active ({activeRoutes.length})
+            Active ({viewMode === 'trips' ? activeTrips.length : activeRoutes.length})
           </button>
           <button
             onClick={() => setStatusFilter('completed')}
             className={`px-3 py-1.5 rounded-md transition-all ${statusFilter === 'completed' ? 'bg-white dark:bg-surface-700 text-emerald-600 dark:text-emerald-400 shadow-xs font-bold' : 'text-surface-600 dark:text-surface-400 hover:text-surface-900 dark:hover:text-surface-200'}`}
           >
-            Completed ({completedRoutes.length})
+            Completed ({viewMode === 'trips' ? completedTrips.length : completedRoutes.length})
           </button>
           <button
             onClick={() => setStatusFilter('archived')}
             className={`px-3 py-1.5 rounded-md transition-all ${statusFilter === 'archived' ? 'bg-white dark:bg-surface-700 text-amber-600 dark:text-amber-400 shadow-xs font-bold' : 'text-surface-600 dark:text-surface-400 hover:text-surface-900 dark:hover:text-surface-200'}`}
           >
-            Archived ({archivedRoutes.length})
+            Archived ({viewMode === 'trips' ? archivedTrips.length : archivedRoutes.length})
           </button>
           <button
             onClick={() => setStatusFilter('all')}
             className={`px-3 py-1.5 rounded-md transition-all ${statusFilter === 'all' ? 'bg-white dark:bg-surface-700 text-surface-900 dark:text-white shadow-xs font-bold' : 'text-surface-600 dark:text-surface-400 hover:text-surface-900 dark:hover:text-surface-200'}`}
           >
-            All ({filtered.length})
+            All ({viewMode === 'trips' ? filteredTrips.length : filtered.length})
           </button>
         </div>
       </div>
 
-      {filtered.length === 0 ? (
+      {viewMode === 'trips' ? (
+        visibleTrips.length === 0 ? (
+          <EmptyState
+            title="No operational route trips"
+            description={
+              search
+                ? 'No imported picklists match your search.'
+                : `Import an SAP picklist to start an operational route trip. All ${routes.length} Route Master templates and worker assignments are preserved.`
+            }
+            action={
+              <div className="flex flex-wrap justify-center gap-2">
+                <Link to="/admin/import">
+                  <Button size="sm" variant="primary">Import SAP Picklist</Button>
+                </Link>
+                <Button size="sm" variant="outline" onClick={() => setViewMode('master')}>
+                  View Route Master ({routes.length})
+                </Button>
+              </div>
+            }
+          />
+        ) : (
+          <div className="space-y-4">
+            {visibleTrips.map((pl) => {
+              const linkedRoute = routes.find((r) => r.id === pl.route_id || r.code === pl.route?.code);
+              const tripDeliveries = deliveries.filter((d) => d.picklist_id === pl.id);
+              const doneCount = tripDeliveries.filter((d) =>
+                ['delivered', 'partial', 'refused', 'failed', 'cancelled'].includes(d.status)
+              ).length;
+              const tripSales = tripDeliveries
+                .filter((d) => d.status === 'delivered' || d.status === 'partial')
+                .reduce((s, d) => s + Number(d.delivered_amount || 0), 0);
+              const workerObj = workers.find((w) => w.id === pl.worker_id) || linkedRoute?.worker;
+
+              return (
+                <Card key={pl.id} className="p-4 border border-surface-200 dark:border-surface-700">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs bg-primary-100 dark:bg-primary-950/60 text-primary-700 dark:text-primary-300 px-2 py-0.5 rounded font-bold">
+                          {pl.picklist_number}
+                        </span>
+                        {linkedRoute?.code && (
+                          <span className="font-mono text-xs bg-surface-100 dark:bg-surface-700 text-surface-700 dark:text-surface-200 px-2 py-0.5 rounded font-semibold">
+                            {linkedRoute.code}
+                          </span>
+                        )}
+                        <h3 className="font-semibold text-base text-surface-900 dark:text-white truncate">
+                          {linkedRoute?.name || pl.route?.name || 'SAP Route Trip'}
+                        </h3>
+                        <StatusBadge status={pl.status} />
+                      </div>
+                      <p className="text-xs text-surface-500 dark:text-surface-400 mt-1">
+                        Date: {pl.date} • {doneCount}/{tripDeliveries.length} deliveries • Sales: {formatCurrency(tripSales || pl.total_amount)}
+                        {workerObj && <> • Worker: {workerObj.name}</>}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 flex-shrink-0">
+                      <Link to={`/admin/picklists/${pl.id}`}>
+                        <Button size="sm" variant="outline">View Trip Details</Button>
+                      </Link>
+                    </div>
+                  </div>
+                </Card>
+              );
+            })}
+          </div>
+        )
+      ) : filtered.length === 0 ? (
         <EmptyState title="No routes found" description={search ? 'Try a different search' : 'Add your first route or import an SAP picklist'} action={!search ? <Button size="sm" onClick={openCreate}>Add Route</Button> : undefined} />
       ) : (
         <div className="space-y-6">

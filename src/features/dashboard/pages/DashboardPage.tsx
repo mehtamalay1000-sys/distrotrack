@@ -6,7 +6,7 @@ import {
   FileUp, ArrowRight, ClipboardList, CalendarDays, Banknote, Clock, IndianRupee,
   PieChart, ChevronDown, ChevronUp
 } from 'lucide-react';
-import { PageHeader, StatCard, Button, Card, StatusBadge, LoadingState } from '@/shared/ui';
+import { PageHeader, StatCard, Button, Card, StatusBadge, LoadingState, ErrorState } from '@/shared/ui';
 import { QK } from '@/lib/queryKeys';
 import { getDashboardStats } from '../services/dashboardService';
 import { getDeliveries } from '@/features/deliveries/services/deliveryService';
@@ -18,9 +18,16 @@ import { PendingCollectionsPanel } from '../components/PendingCollectionsPanel';
 export function DashboardPage() {
   const navigate = useNavigate();
 
-  const { data: stats, isLoading: statsLoading } = useQuery({
+  const {
+    data: stats,
+    isLoading: statsLoading,
+    isError: statsIsError,
+    error: statsError,
+    refetch: refetchStats,
+  } = useQuery({
     queryKey: QK.dashboardStats,
     queryFn: getDashboardStats,
+    retry: 1,
   });
 
   const { data: allDeliveries = [] } = useQuery({
@@ -62,6 +69,16 @@ export function DashboardPage() {
     enabled: isMonthEnd,
     retry: false,
   });
+
+  if (statsIsError) {
+    return (
+      <ErrorState
+        title="Failed to load daily dashboard"
+        message={(statsError as Error)?.message || 'Unable to load financial summary. Please try again.'}
+        retry={() => refetchStats()}
+      />
+    );
+  }
 
   if (statsLoading || !stats) return <LoadingState message="Loading daily dashboard…" />;
 

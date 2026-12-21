@@ -9,11 +9,11 @@ interface PageHeaderProps {
 export function PageHeader({ title, description, actions }: PageHeaderProps) {
   return (
     <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 mb-6">
-      <div className="min-w-0">
+      <div className="min-w-0 flex-1">
         <h1 className="text-lg sm:text-xl font-bold text-surface-900 dark:text-white tracking-tight break-words">{title}</h1>
         {description && <p className="text-xs sm:text-sm text-surface-500 dark:text-surface-400 mt-0.5">{description}</p>}
       </div>
-      {actions && <div className="flex items-center gap-2 flex-wrap flex-shrink-0">{actions}</div>}
+      {actions && <div className="flex items-center gap-2 flex-wrap min-w-0 sm:justify-end">{actions}</div>}
     </div>
   );
 }
