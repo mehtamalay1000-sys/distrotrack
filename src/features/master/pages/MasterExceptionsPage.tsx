@@ -110,7 +110,7 @@ export function MasterExceptionsPage() {
                       {route.routeName} — {route.workerName}
                     </div>
                     <div className="text-xs text-slate-500 mt-0.5">
-                      Picklist #{route.picklist_number} · Declared Cash: {formatCurrency(route.actual_cash_returned || 0)}
+                      Picklist #{route.picklist_number} · Declared Cash: {route.actual_cash_returned != null ? formatCurrency(route.actual_cash_returned) : 'Not Declared'}
                       {route.cash_discrepancy ? ` · Cash Diff: ${formatCurrency(route.cash_discrepancy)}` : ''}
                     </div>
                     {route.notes && (

@@ -953,10 +953,11 @@ export interface WorkerRouteHistoryItem {
   credit_sales: number;
   prior_outstanding_recoveries: number;
   approved_expenses: number;
+  route_cash_expenses?: number;
   cash_expenses: number;
   expected_cash: number;
-  actual_cash_returned: number;
-  cash_discrepancy: number;
+  actual_cash_returned: number | null;
+  cash_discrepancy: number | null;
   started_at: string | null;
   completed_at: string | null;
 }
@@ -994,8 +995,8 @@ export async function getWorkerRouteHistory(workerId: string, limit = 50): Promi
       approved_expenses: 0,
       cash_expenses: 0,
       expected_cash: Number(p.total_cash || 0),
-      actual_cash_returned: Number((p as any).net_cash_deposit || 0),
-      cash_discrepancy: 0,
+      actual_cash_returned: p.actual_cash_returned ?? null,
+      cash_discrepancy: p.cash_discrepancy ?? null,
       started_at: p.started_at || null,
       completed_at: p.completed_at || null,
     }));

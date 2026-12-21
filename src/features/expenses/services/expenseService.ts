@@ -96,6 +96,7 @@ export interface CreateExpenseInput {
   route_id?: string;
   picklist_id?: string;
   expense_type?: ExpenseType;
+  funding_source?: 'route_cash' | 'worker_personal' | 'company_direct';
   status?: ExpenseStatus;
   receipt_url?: string;
   visible_to_worker?: boolean;
@@ -122,6 +123,7 @@ export async function createExpense(input: CreateExpenseInput): Promise<Expense>
       p_visible_to_worker: input.visible_to_worker ?? true,
       p_idempotency_key: idempKey,
       p_actor_id: input.actor_id || input.worker_id || null,
+      p_funding_source: input.funding_source ?? null,
     });
 
     if (!error && rpcRes && rpcRes.expense_id) {
@@ -181,11 +183,16 @@ export async function createExpense(input: CreateExpenseInput): Promise<Expense>
   return fallback;
 }
 
-export async function approveExpense(expenseId: string, actorId?: string): Promise<{ success: boolean; status: string }> {
+export async function approveExpense(
+  expenseId: string,
+  actorId?: string,
+  fundingSource?: 'route_cash' | 'worker_personal' | 'company_direct'
+): Promise<{ success: boolean; status: string }> {
   try {
     const { data, error } = await supabase.rpc('approve_expense', {
       p_expense_id: expenseId,
       p_actor_id: actorId || 'Admin',
+      p_funding_source: fundingSource ?? null,
     });
 
     if (!error && data) {

@@ -275,7 +275,6 @@ export async function getDashboardStats(): Promise<DashboardStats> {
     }
     const cashExpensesToday = Number(todaySummaryRes?.cash_expenses ?? 0);
     const contributionBeforeCogsToday = Number(
-      todaySummaryRes?.net_cash_deposit ??
       todaySummaryRes?.contribution_before_cogs ??
       (todaySales - totalExpensesToday)
     );

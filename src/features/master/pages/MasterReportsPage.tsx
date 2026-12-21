@@ -354,11 +354,11 @@ export function MasterReportsPage() {
                         <td className="px-3 py-2.5 text-right tabular-nums text-rose-600">{fmt(r.approved_expenses)}</td>
                         <td className="px-3 py-2.5 text-right tabular-nums font-bold text-indigo-700">{fmt(r.contribution_before_cogs)}</td>
                         <td className="px-3 py-2.5 text-right tabular-nums text-slate-600">{fmt(r.expected_cash)}</td>
-                        <td className="px-3 py-2.5 text-right tabular-nums text-slate-900">{fmt(r.actual_cash_returned)}</td>
+                        <td className="px-3 py-2.5 text-right tabular-nums text-slate-900">{r.actual_cash_returned != null ? fmt(r.actual_cash_returned) : 'Not Declared'}</td>
                         <td className={`px-3 py-2.5 text-right tabular-nums font-bold ${
-                          r.cash_discrepancy !== 0 ? 'text-rose-600' : 'text-slate-400'
+                          r.cash_discrepancy != null && r.cash_discrepancy !== 0 ? 'text-rose-600' : 'text-slate-400'
                         }`}>
-                          {fmt(r.cash_discrepancy)}
+                          {r.cash_discrepancy != null ? fmt(r.cash_discrepancy) : '—'}
                         </td>
                         <td className="px-3 py-2.5 text-center whitespace-nowrap">
                           <span className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
@@ -385,8 +385,8 @@ export function MasterReportsPage() {
                       <td className="px-3 py-2.5 text-right tabular-nums text-rose-600">{fmt(routeProfitability.totals.approved_expenses)}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums text-indigo-700">{fmt(routeProfitability.totals.contribution_before_cogs)}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums text-slate-700">{fmt(routeProfitability.totals.expected_cash)}</td>
-                      <td className="px-3 py-2.5 text-right tabular-nums text-slate-900">{fmt(routeProfitability.totals.actual_cash_returned)}</td>
-                      <td className="px-3 py-2.5 text-right tabular-nums text-rose-600">{fmt(routeProfitability.totals.cash_discrepancy)}</td>
+                      <td className="px-3 py-2.5 text-right tabular-nums text-slate-900">{fmt(routeProfitability.totals.actual_cash_returned ?? 0)}</td>
+                      <td className="px-3 py-2.5 text-right tabular-nums text-rose-600">{fmt(routeProfitability.totals.cash_discrepancy ?? 0)}</td>
                       <td className="px-3 py-2.5" />
                     </tr>
                   </tfoot>

@@ -640,6 +640,8 @@ export interface Expense {
   idempotency_key: string | null;
   approved_at: string | null;
   approved_by: string | null;
+  submission_source?: 'route_checkin' | 'worker_expenses_tab' | 'admin_panel' | 'unknown';
+  funding_source?: 'route_cash' | 'worker_personal' | 'company_direct' | 'unknown';
   reimbursement_status?: 'unpaid' | 'paid' | 'not_applicable';
   reimbursed_at?: string | null;
   reimbursed_by?: string | null;
@@ -686,11 +688,15 @@ export interface RouteProfitabilityItem {
   prior_outstanding_recoveries?: number;
   total_collected: number;
   approved_expenses: number;
+  route_cash_expenses?: number;
   cash_expenses: number;
   non_cash_expenses: number;
   expected_cash: number;
-  actual_cash_returned: number;
-  cash_discrepancy: number;
+  actual_cash_returned: number | null;
+  cash_discrepancy: number | null;
+  pending_cash?: number;
+  has_stock_discrepancy?: boolean;
+  has_cash_discrepancy?: boolean;
   contribution_before_cogs: number;
   // Authoritative COGS fields
   cogs?: number;
@@ -722,11 +728,15 @@ export interface RouteProfitabilityTotals {
   prior_outstanding_recoveries?: number;
   total_collected: number;
   approved_expenses: number;
+  route_cash_expenses?: number;
   cash_expenses: number;
   non_cash_expenses: number;
   expected_cash: number;
-  actual_cash_returned: number;
-  cash_discrepancy: number;
+  actual_cash_returned: number | null;
+  cash_discrepancy: number | null;
+  pending_cash?: number;
+  has_stock_discrepancy?: boolean;
+  has_cash_discrepancy?: boolean;
   contribution_before_cogs: number;
   // Authoritative COGS totals
   cogs?: number;

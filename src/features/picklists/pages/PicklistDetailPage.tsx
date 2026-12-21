@@ -261,20 +261,29 @@ export function PicklistDetailPage() {
               </div>
             </div>
             <div>
-              <span className="text-surface-500">Declared Cash:</span>
+              <span className="text-surface-500">Declared Cash vs Expected Handover:</span>
               <div className="font-semibold text-surface-900 dark:text-white mt-0.5">
-                ₹{Number(picklist.actual_cash_returned ?? 0).toLocaleString('en-IN')}{' '}
-                {picklist.cash_discrepancy ? (
-                  <span className={picklist.cash_discrepancy < 0 ? 'text-rose-600 font-bold' : 'text-emerald-600 font-bold'}>
-                    (Diff: ₹{Number(picklist.cash_discrepancy).toFixed(2)})
+                {picklist.actual_cash_returned != null
+                  ? `₹${Number(picklist.actual_cash_returned).toLocaleString('en-IN')}`
+                  : <span className="text-amber-600">Not Declared</span>}
+                {picklist.net_cash_deposit != null && (
+                  <span className="text-surface-500 font-normal">
+                    {' '}/ Exp: ₹{Number(picklist.net_cash_deposit).toLocaleString('en-IN')}
                   </span>
+                )}
+                {picklist.cash_discrepancy != null && Math.abs(Number(picklist.cash_discrepancy)) > 0.01 ? (
+                  <span className={picklist.cash_discrepancy < 0 ? 'text-rose-600 font-bold' : 'text-emerald-600 font-bold'}>
+                    {' '}(Cash Diff: ₹{Number(picklist.cash_discrepancy).toFixed(2)})
+                  </span>
+                ) : picklist.actual_cash_returned != null ? (
+                  <span className="text-emerald-600 font-semibold"> (Cash Reconciled)</span>
                 ) : null}
               </div>
             </div>
             <div>
-              <span className="text-surface-500">Recorded Discrepancies:</span>
+              <span className="text-surface-500">Recorded Stock Exceptions:</span>
               <div className="font-semibold text-surface-900 dark:text-white mt-0.5">
-                {exceptions.length} exception(s) logged
+                {exceptions.length} stock exception(s) logged
               </div>
             </div>
           </div>

@@ -1146,7 +1146,7 @@ export function ReportsPage() {
                   </tr>
                 )}
                 {routeProfitability?.routes?.map((item, idx) => {
-                  const hasDiscrepancy = Math.abs(item.cash_discrepancy) > 0.01;
+                  const hasDiscrepancy = item.cash_discrepancy != null && Math.abs(item.cash_discrepancy) > 0.01;
                   const itemCogs = Number(item.cogs ?? 0);
                   const itemCogsIncomplete = item.cogs_status === 'incomplete' || (item.missing_cost_items_count ?? 0) > 0;
                   const itemGrossProfit = Number(item.gross_profit ?? (item.sales - itemCogs));
@@ -1203,10 +1203,10 @@ export function ReportsPage() {
                         {formatCurrency(item.expected_cash)}
                       </td>
                       <td className="text-right font-bold text-surface-900 dark:text-white">
-                        {formatCurrency(item.actual_cash_returned)}
+                        {item.actual_cash_returned != null ? formatCurrency(item.actual_cash_returned) : <span className="text-xs font-medium text-amber-600">Not Declared</span>}
                       </td>
                       <td className={`text-right font-bold ${hasDiscrepancy ? 'text-rose-600 dark:text-rose-400' : 'text-surface-400'}`}>
-                        {formatCurrency(item.cash_discrepancy)}
+                        {item.cash_discrepancy != null ? formatCurrency(item.cash_discrepancy) : '—'}
                       </td>
                       <td className="text-center">
                         <div className="flex flex-col items-center gap-0.5">
@@ -1276,10 +1276,10 @@ export function ReportsPage() {
                       {formatCurrency(routeProfitability.totals.expected_cash)}
                     </td>
                     <td className="text-right text-surface-900 dark:text-white">
-                      {formatCurrency(routeProfitability.totals.actual_cash_returned)}
+                      {formatCurrency(routeProfitability.totals.actual_cash_returned ?? 0)}
                     </td>
                     <td className="text-right text-surface-900 dark:text-white">
-                      {formatCurrency(routeProfitability.totals.cash_discrepancy)}
+                      {formatCurrency(routeProfitability.totals.cash_discrepancy ?? 0)}
                     </td>
                     <td></td>
                   </tr>
