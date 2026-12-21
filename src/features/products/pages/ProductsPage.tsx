@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -6,7 +6,8 @@ import {
   Plus, Search, Edit2, Trash2, Package, Trophy, Calendar, MapPin,
   TrendingUp, BarChart3, Tag, Layers, RefreshCw, FileSpreadsheet, Scale,
   PackagePlus, History, AlertTriangle, ArrowDownToLine, Truck, RotateCcw,
-  AlertCircle, ShieldAlert, Boxes, CheckCircle2, Loader2, UploadCloud, TrendingDown
+  AlertCircle, ShieldAlert, Boxes, CheckCircle2, Loader2, UploadCloud, TrendingDown,
+  ChevronDown, MoreHorizontal
 } from 'lucide-react';
 import { PageHeader, Button, Input, Modal, EmptyState, LoadingState, ErrorState, StatusBadge } from '@/shared/ui';
 import { HistoricalSalesImportModal } from '../components/HistoricalSalesImportModal';
@@ -375,104 +376,216 @@ export function ProductsPage({ defaultTab }: ProductsPageProps) {
     }
   };
 
+  const [moreActionsOpen, setMoreActionsOpen] = useState(false);
+  const [dangerMenuOpen, setDangerMenuOpen] = useState(false);
+  const moreActionsRef = useRef<HTMLDivElement>(null);
+  const dangerMenuRef = useRef<HTMLDivElement>(null);
+  const historicalFileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    function handleOutsideClick(e: MouseEvent) {
+      if (moreActionsRef.current && !moreActionsRef.current.contains(e.target as Node)) {
+        setMoreActionsOpen(false);
+      }
+      if (dangerMenuRef.current && !dangerMenuRef.current.contains(e.target as Node)) {
+        setDangerMenuOpen(false);
+      }
+    }
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setMoreActionsOpen(false);
+        setDangerMenuOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5 max-w-full overflow-x-hidden">
       <PageHeader
         title="Products & Inventory"
         description="FMCG Product Master Catalog and Real-Time Authoritative Inventory Ledger"
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <Link to="/admin/inventory/import-stock">
-              <Button variant="primary" icon={<PackagePlus className="h-4 w-4" />}>
-                Import New Stock
-              </Button>
-            </Link>
-            <Link to="/admin/inventory/import-sales">
-              <Button variant="outline" icon={<TrendingDown className="h-4 w-4 text-indigo-600" />}>
-                Import SAP Sales
-              </Button>
-            </Link>
-            <Link to="/admin/inventory/register">
-              <Button variant="outline" icon={<FileSpreadsheet className="h-4 w-4 text-primary-600" />}>
-                Quantity Register
-              </Button>
-            </Link>
-            <Link to="/admin/inventory/reconciliation">
-              <Button variant="outline" icon={<Scale className="h-4 w-4 text-amber-600" />}>
-                SAP Reconciliation
-              </Button>
-            </Link>
+      />
 
-            <label className="cursor-pointer">
-              <input
-                type="file"
-                accept=".xlsx,.xls"
-                className="hidden"
-                disabled={uploadingSales}
-                onChange={handleHistoricalFileChange}
-              />
-              <span className="inline-flex items-center justify-center font-medium rounded-xl transition-colors h-9 px-3 text-xs gap-1.5 border border-surface-300 dark:border-surface-600 text-surface-700 dark:text-surface-300 hover:bg-surface-50 dark:hover:bg-surface-700">
-                {uploadingSales ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileSpreadsheet className="h-3.5 w-3.5 text-blue-500" />}
-                Import Historical Sales
-              </span>
-            </label>
+      {/* Hidden file input for Historical Sales Import */}
+      <input
+        ref={historicalFileInputRef}
+        type="file"
+        accept=".xlsx,.xls"
+        className="hidden"
+        disabled={uploadingSales}
+        onChange={handleHistoricalFileChange}
+      />
 
-            {activeTab === 'catalog' && (
-              <>
-                <Button
-                  variant="outline"
-                  icon={<Trash2 className="h-4 w-4 text-rose-500" />}
-                  onClick={() => {
-                    if (confirm('Clear all imported sales analytics data and picklists?')) {
-                      clearSalesMut.mutate();
-                    }
-                  }}
-                  loading={clearSalesMut.isPending}
-                >
-                  Clear Sales Data
-                </Button>
-                <Button
-                  id="btn-clean-product-master"
-                  variant="outline"
-                  icon={<Trash2 className="h-4 w-4 text-amber-600" />}
-                  onClick={() => {
-                    cleanCatalogMut.mutate();
-                  }}
-                  loading={cleanCatalogMut.isPending}
-                >
-                  Clean Product Master
-                </Button>
-                <Button icon={<Plus className="h-4 w-4" />} onClick={openCreate}>
-                  Add Product
-                </Button>
-              </>
-            )}
+      {/* Responsive Action Toolbar below heading */}
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700/80 rounded-xl p-3 shadow-xs">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <Link to="/admin/inventory/import-stock">
+            <Button variant="primary" icon={<PackagePlus className="h-4 w-4" />}>
+              Import New Stock
+            </Button>
+          </Link>
 
-            {isAuthorized && (
-              <Button
-                id="btn-reset-test-inventory"
-                variant="outline"
-                className="border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 gap-1.5 text-xs font-semibold"
-                icon={<AlertTriangle className="h-4 w-4 text-rose-600" />}
-                onClick={() => setClearInventoryModalOpen(true)}
+          {activeTab === 'catalog' && (
+            <Button variant="outline" icon={<Plus className="h-4 w-4" />} onClick={openCreate}>
+              Add Product
+            </Button>
+          )}
+
+          {activeTab === 'inventory' && (
+            <Button
+              variant="outline"
+              icon={<RefreshCw className={`h-4 w-4 ${loadingInventory ? 'animate-spin' : ''}`} />}
+              onClick={() => refetchInventory()}
+              loading={loadingInventory}
+            >
+              Refresh Stock
+            </Button>
+          )}
+
+          {/* Secondary Actions Dropdown */}
+          <div className="relative" ref={moreActionsRef}>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setMoreActionsOpen((v) => !v);
+                setDangerMenuOpen(false);
+              }}
+              icon={<MoreHorizontal className="h-4 w-4" />}
+            >
+              More Actions
+              <ChevronDown className="h-3.5 w-3.5 ml-1 opacity-70" />
+            </Button>
+
+            {moreActionsOpen && (
+              <div
+                role="menu"
+                aria-label="More Actions"
+                className="absolute left-0 mt-1.5 w-60 rounded-xl bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 shadow-lg z-30 py-1.5"
               >
-                Reset Test Inventory
-              </Button>
-            )}
-
-            {activeTab === 'inventory' && (
-              <Button
-                variant="outline"
-                icon={<RefreshCw className={`h-4 w-4 ${loadingInventory ? 'animate-spin' : ''}`} />}
-                onClick={() => refetchInventory()}
-                loading={loadingInventory}
-              >
-                Refresh Stock
-              </Button>
+                <Link
+                  to="/admin/inventory/import-sales"
+                  onClick={() => setMoreActionsOpen(false)}
+                  className="flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-surface-700 dark:text-surface-200 hover:bg-surface-50 dark:hover:bg-surface-700/70 transition-colors"
+                >
+                  <TrendingDown className="h-4 w-4 text-indigo-600 dark:text-indigo-400 flex-shrink-0" />
+                  <span>Import SAP Sales</span>
+                </Link>
+                <Link
+                  to="/admin/inventory/register"
+                  onClick={() => setMoreActionsOpen(false)}
+                  className="flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-surface-700 dark:text-surface-200 hover:bg-surface-50 dark:hover:bg-surface-700/70 transition-colors"
+                >
+                  <FileSpreadsheet className="h-4 w-4 text-primary-600 dark:text-primary-400 flex-shrink-0" />
+                  <span>Quantity Register</span>
+                </Link>
+                <Link
+                  to="/admin/inventory/reconciliation"
+                  onClick={() => setMoreActionsOpen(false)}
+                  className="flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-surface-700 dark:text-surface-200 hover:bg-surface-50 dark:hover:bg-surface-700/70 transition-colors"
+                >
+                  <Scale className="h-4 w-4 text-amber-600 dark:text-amber-400 flex-shrink-0" />
+                  <span>SAP Reconciliation</span>
+                </Link>
+                <button
+                  type="button"
+                  disabled={uploadingSales}
+                  onClick={() => {
+                    setMoreActionsOpen(false);
+                    historicalFileInputRef.current?.click();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-left text-surface-700 dark:text-surface-200 hover:bg-surface-50 dark:hover:bg-surface-700/70 transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {uploadingSales
+                    ? <Loader2 className="h-4 w-4 animate-spin text-blue-500 flex-shrink-0" />
+                    : <FileSpreadsheet className="h-4 w-4 text-blue-500 flex-shrink-0" />}
+                  <span>Import Historical Sales</span>
+                </button>
+              </div>
             )}
           </div>
-        }
-      />
+        </div>
+
+        {/* Separated Destructive Actions Menu */}
+        {(activeTab === 'catalog' || isAuthorized) && (
+          <div className="relative" ref={dangerMenuRef}>
+            <Button
+              type="button"
+              variant="outline"
+              className="border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+              icon={<ShieldAlert className="h-4 w-4 text-rose-600 dark:text-rose-400" />}
+              onClick={() => {
+                setDangerMenuOpen((v) => !v);
+                setMoreActionsOpen(false);
+              }}
+            >
+              Destructive Actions
+              <ChevronDown className="h-3.5 w-3.5 ml-1 opacity-70" />
+            </Button>
+
+            {dangerMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Destructive Actions"
+                className="absolute right-0 mt-1.5 w-64 rounded-xl bg-white dark:bg-surface-800 border border-rose-200 dark:border-rose-800/80 shadow-lg z-30 py-1.5"
+              >
+                <div className="px-3.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400 border-b border-surface-100 dark:border-surface-700">
+                  Protected Cleanup Operations
+                </div>
+                {activeTab === 'catalog' && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={clearSalesMut.isPending}
+                      onClick={() => {
+                        setDangerMenuOpen(false);
+                        if (confirm('Clear all imported sales analytics data and picklists?')) {
+                          clearSalesMut.mutate();
+                        }
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-left text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors disabled:opacity-50 cursor-pointer"
+                    >
+                      <Trash2 className="h-4 w-4 text-rose-500 flex-shrink-0" />
+                      <span>Clear Sales Data</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cleanCatalogMut.isPending}
+                      onClick={() => {
+                        setDangerMenuOpen(false);
+                        cleanCatalogMut.mutate();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-left text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 transition-colors disabled:opacity-50 cursor-pointer"
+                    >
+                      <Trash2 className="h-4 w-4 text-amber-600 flex-shrink-0" />
+                      <span>Clean Product Master</span>
+                    </button>
+                  </>
+                )}
+                {isAuthorized && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDangerMenuOpen(false);
+                      setClearInventoryModalOpen(true);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-left text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors cursor-pointer"
+                  >
+                    <AlertTriangle className="h-4 w-4 text-rose-600 flex-shrink-0" />
+                    <span>Reset Test Inventory</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Main Feature Tabs */}
       <div className="flex items-center gap-2 border-b border-surface-200 dark:border-surface-700 pb-2 overflow-x-auto">
