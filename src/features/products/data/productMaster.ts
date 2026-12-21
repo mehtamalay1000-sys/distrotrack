@@ -48,6 +48,8 @@ export const KNOWN_MRP_MAP: Record<string, number> = {
   '61045080': 80,
   '61046621': 170,
   '61046809': 210,
+  '61060449': 166,
+  '61064168': 166,
   '61050877': 208,
   '61050878': 135,
   '61050880': 103,
@@ -134,6 +136,21 @@ for (const entry of RAW_SAP_PRODUCTS) {
   const unpadded = cleanSku.toUpperCase().replace(/^0+/, '');
   if (unpadded && !SAP_REFERENCE_CATALOG.has(unpadded)) {
     SAP_REFERENCE_CATALOG.set(unpadded, refItem);
+  }
+}
+
+// Verified Colgate SAP SKUs encountered in December picklists (no invented costs/case sizes)
+export const VERIFIED_SAP_PRODUCTS: ProductMasterEntry[] = [
+  { sku: '61060449', name: 'SF Char 10+2 Med', mrp: 166, category: 'Toothbrush', unit: 'pcs', uom: 'EA', brand: 'Colgate' },
+  { sku: '61064168', name: 'SF 11+2 ZZ Char M', mrp: 166, category: 'Toothbrush', unit: 'pcs', uom: 'EA', brand: 'Colgate' },
+  { sku: '61065209', name: 'ZZ 9+3 Char (M)', mrp: 0, category: 'Toothbrush', unit: 'pcs', uom: 'EA', brand: 'Colgate' },
+  { sku: '61065211', name: 'EC 10+3 M', mrp: 200, category: 'Toothbrush', unit: 'pcs', uom: 'EA', brand: 'Colgate' },
+  { sku: '61065212', name: 'Cibaca 123 9+3', mrp: 135, category: 'Toothbrush', unit: 'pcs', uom: 'EA', brand: 'Colgate' },
+];
+
+for (const verified of VERIFIED_SAP_PRODUCTS) {
+  if (!SAP_REFERENCE_CATALOG.has(verified.sku)) {
+    SAP_REFERENCE_CATALOG.set(verified.sku, verified);
   }
 }
 

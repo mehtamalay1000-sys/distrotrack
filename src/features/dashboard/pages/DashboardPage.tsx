@@ -471,7 +471,7 @@ export function DashboardPage() {
 
                 <div className="p-2.5 bg-amber-500/10 border border-amber-200 dark:border-amber-800/40 rounded-lg text-[11px] text-amber-800 dark:text-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <span className="min-w-0">
-                    <strong>Model Distinction:</strong> This Month-End Net Margin is based on <em>total monthly purchase spend</em>. Realized product cost from actual fulfilled deliveries is <strong>{formatCurrency(monthEndMargin?.realized_cogs ?? stats.monthlyCogs)}</strong> (Realized Route Profit: <strong>{formatCurrency(monthEndMargin?.realized_net_profit ?? stats.monthlyNetProfit)}</strong>).
+                    <strong>Model Distinction:</strong> This Month-End Net Margin is based on <em>total monthly purchase spend</em>. Realized product cost from actual fulfilled deliveries is <strong>{stats.cogsStatus === 'incomplete' ? 'Unavailable (Incomplete COGS)' : formatCurrency(monthEndMargin?.realized_cogs ?? stats.monthlyCogs)}</strong> (Realized Route Profit: <strong>{stats.cogsStatus === 'incomplete' ? 'Unavailable' : formatCurrency(monthEndMargin?.realized_net_profit ?? stats.monthlyNetProfit)}</strong>).
                   </span>
                   <Button variant="outline" size="sm" className="self-start sm:self-auto flex-shrink-0" onClick={() => navigate('/master/financial')}>
                     View Route Profitability →

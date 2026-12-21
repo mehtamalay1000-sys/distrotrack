@@ -34,6 +34,12 @@ export function ExpensesPage() {
   const [statusFilter, setStatusFilter] = useState<'all' | ExpenseStatus>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [methodFilter, setMethodFilter] = useState<string>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'route_checkin' | 'worker_expenses_tab' | 'admin_modal' | 'unknown'>('all');
+  const [routeFilter, setRouteFilter] = useState<string>('all');
+  const [dateFrom, setDateFrom] = useState<string>('');
+  const [dateTo, setDateTo] = useState<string>('');
+  const [routeClosingMonth, setRouteClosingMonth] = useState<string>(getLocalDateString().slice(0, 7));
+  const [routeClosingRouteId, setRouteClosingRouteId] = useState<string>('all');
 
   // Reject / Reverse modal states
   const [rejectModalOpen, setRejectModalOpen] = useState(false);
@@ -182,14 +188,30 @@ export function ExpensesPage() {
   }
 
   // ── Filtered Expenses & Calculations ──────────────────────────────
-  const filteredExpenses = expenses.filter((e) => {
-    if (statusFilter !== 'all' && e.status !== statusFilter) return false;
+  const matchesNonStatusFilters = (e: Expense) => {
     if (categoryFilter !== 'all' && e.category !== categoryFilter) return false;
     if (methodFilter !== 'all' && e.payment_method !== methodFilter) return false;
+    if (routeFilter !== 'all' && (e.route_id || '') !== routeFilter) return false;
+    if (dateFrom && (e.date || '') < dateFrom) return false;
+    if (dateTo && (e.date || '') > dateTo) return false;
+    if (sourceFilter !== 'all') {
+      const src = e.submission_source || 'unknown';
+      if (sourceFilter === 'unknown') {
+        if (src !== 'unknown') return false;
+      } else if (src !== sourceFilter) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const baseScopedExpenses = expenses.filter(matchesNonStatusFilters);
+  const filteredExpenses = baseScopedExpenses.filter((e) => {
+    if (statusFilter !== 'all' && e.status !== statusFilter) return false;
     return true;
   });
 
-  const approvedExpenses = expenses.filter((e) => e.status === 'approved');
+  const approvedExpenses = baseScopedExpenses.filter((e) => e.status === 'approved');
   const totalApproved = approvedExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
   const totalApprovedRouteCash = approvedExpenses
     .filter((e) => e.funding_source === 'route_cash')
@@ -209,8 +231,28 @@ export function ExpensesPage() {
   const totalApprovedUnknownFunding = approvedExpenses
     .filter((e) => !e.funding_source || e.funding_source === 'unknown')
     .reduce((sum, e) => sum + Number(e.amount || 0), 0);
-  const pendingExpenses = expenses.filter((e) => e.status === 'pending');
+  const pendingExpenses = baseScopedExpenses.filter((e) => e.status === 'pending');
   const totalPending = pendingExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
+
+  // ── Monthly Route Closing Expense Breakdown (Tempo, Labour, Tea, Total) ─
+  const routeClosingScoped = expenses.filter((e) => {
+    if (e.status !== 'approved') return false;
+    if (e.submission_source !== 'route_checkin') return false;
+    if (routeClosingMonth && !(e.date || '').startsWith(routeClosingMonth)) return false;
+    if (routeClosingRouteId !== 'all' && (e.route_id || '') !== routeClosingRouteId) return false;
+    return true;
+  });
+  const rcTempo = routeClosingScoped
+    .filter((e) => ['fuel', 'toll', 'parking', 'vehicle_maintenance'].includes(e.category))
+    .reduce((s, e) => s + Number(e.amount || 0), 0);
+  const rcLabour = routeClosingScoped
+    .filter((e) => e.category === 'loading_unloading')
+    .reduce((s, e) => s + Number(e.amount || 0), 0);
+  const rcTea = routeClosingScoped
+    .filter((e) => e.category === 'food')
+    .reduce((s, e) => s + Number(e.amount || 0), 0);
+  const rcTotal = routeClosingScoped.reduce((s, e) => s + Number(e.amount || 0), 0);
+  const rcOther = Math.max(0, rcTotal - rcTempo - rcLabour - rcTea);
 
   if (isLoading) return <LoadingState />;
   if (error) return <ErrorState message={(error as Error).message} />;
@@ -362,6 +404,62 @@ export function ExpensesPage() {
         </div>
       </div>
 
+      {/* ── Monthly Route Closing Expense Breakdown ─────────────────── */}
+      <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-2xl p-4 shadow-xs space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold text-surface-900 dark:text-white">
+              Monthly Route Closing Expense Breakdown
+            </h2>
+            <p className="text-xs text-surface-500 dark:text-surface-400">
+              Approved End-Route expenses (submission_source = route_checkin)
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="month"
+              value={routeClosingMonth}
+              onChange={(e) => setRouteClosingMonth(e.target.value)}
+              aria-label="Route Closing Month"
+              className="h-8 px-2 text-xs font-medium border border-surface-300 dark:border-surface-600 rounded-lg bg-surface-50 dark:bg-surface-900 text-surface-800 dark:text-surface-200 outline-none"
+            />
+            <select
+              value={routeClosingRouteId}
+              onChange={(e) => setRouteClosingRouteId(e.target.value)}
+              aria-label="Route Closing Route Filter"
+              className="h-8 px-2.5 text-xs font-medium border border-surface-300 dark:border-surface-600 rounded-lg bg-surface-50 dark:bg-surface-900 text-surface-800 dark:text-surface-200 outline-none"
+            >
+              <option value="all">All Routes</option>
+              {routes.map((r) => (
+                <option key={r.id} value={r.id}>{r.name}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+          <div className="p-2.5 rounded-xl bg-surface-50 dark:bg-surface-900/60 border border-surface-200/70 dark:border-surface-700/70">
+            <div className="text-surface-500 dark:text-surface-400 font-semibold">Tempo / Fuel</div>
+            <div className="text-base font-bold text-surface-900 dark:text-white mt-0.5">{formatCurrency(rcTempo)}</div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-surface-50 dark:bg-surface-900/60 border border-surface-200/70 dark:border-surface-700/70">
+            <div className="text-surface-500 dark:text-surface-400 font-semibold">Labour / Hamali</div>
+            <div className="text-base font-bold text-surface-900 dark:text-white mt-0.5">{formatCurrency(rcLabour)}</div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-surface-50 dark:bg-surface-900/60 border border-surface-200/70 dark:border-surface-700/70">
+            <div className="text-surface-500 dark:text-surface-400 font-semibold">Tea / Food</div>
+            <div className="text-base font-bold text-surface-900 dark:text-white mt-0.5">{formatCurrency(rcTea)}</div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-surface-50 dark:bg-surface-900/60 border border-surface-200/70 dark:border-surface-700/70">
+            <div className="text-surface-500 dark:text-surface-400 font-semibold">Other</div>
+            <div className="text-base font-bold text-surface-900 dark:text-white mt-0.5">{formatCurrency(rcOther)}</div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/40">
+            <div className="text-emerald-700 dark:text-emerald-300 font-semibold">Total Route Closing</div>
+            <div className="text-base font-bold text-emerald-700 dark:text-emerald-300 mt-0.5">{formatCurrency(rcTotal)}</div>
+          </div>
+        </div>
+      </div>
+
       {/* ── Funding Source Breakdown (Reconciles 100% of Approved Expenses) ── */}
       <div className="bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl px-4 py-2.5 flex flex-wrap items-center gap-4 text-xs">
         <span className="font-bold uppercase tracking-wider text-surface-500 dark:text-surface-400 text-[10px]">
@@ -429,6 +527,46 @@ export function ExpensesPage() {
             <option value="bank">Bank Transfer</option>
             <option value="other">Other</option>
           </select>
+
+          <select
+            value={sourceFilter}
+            onChange={(e) => setSourceFilter(e.target.value as any)}
+            aria-label="Expense Source Filter"
+            className="w-full lg:w-auto h-9 lg:h-8 px-2.5 text-xs font-medium border border-surface-300 dark:border-surface-600 rounded-lg bg-surface-50 dark:bg-surface-900 text-surface-800 dark:text-surface-200 outline-none"
+          >
+            <option value="all">All Expenses</option>
+            <option value="route_checkin">Route Closing Expenses</option>
+            <option value="worker_expenses_tab">Worker Expenses</option>
+            <option value="admin_modal">Admin Expenses</option>
+            <option value="unknown">Historical / Unknown</option>
+          </select>
+
+          <select
+            value={routeFilter}
+            onChange={(e) => setRouteFilter(e.target.value)}
+            aria-label="Route Filter"
+            className="w-full lg:w-auto h-9 lg:h-8 px-2.5 text-xs font-medium border border-surface-300 dark:border-surface-600 rounded-lg bg-surface-50 dark:bg-surface-900 text-surface-800 dark:text-surface-200 outline-none"
+          >
+            <option value="all">All Routes</option>
+            {routes.map((r) => (
+              <option key={r.id} value={r.id}>{r.name}</option>
+            ))}
+          </select>
+
+          <input
+            type="date"
+            value={dateFrom}
+            onChange={(e) => setDateFrom(e.target.value)}
+            aria-label="From Date"
+            className="w-full lg:w-auto h-9 lg:h-8 px-2 text-xs font-medium border border-surface-300 dark:border-surface-600 rounded-lg bg-surface-50 dark:bg-surface-900 text-surface-800 dark:text-surface-200 outline-none"
+          />
+          <input
+            type="date"
+            value={dateTo}
+            onChange={(e) => setDateTo(e.target.value)}
+            aria-label="To Date"
+            className="w-full lg:w-auto h-9 lg:h-8 px-2 text-xs font-medium border border-surface-300 dark:border-surface-600 rounded-lg bg-surface-50 dark:bg-surface-900 text-surface-800 dark:text-surface-200 outline-none"
+          />
         </div>
       </div>
 

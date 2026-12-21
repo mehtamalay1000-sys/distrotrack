@@ -574,7 +574,7 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
   let totalPhysicalQty = 0;
   let totalFreeQty = 0;
   for (const item of allItems) {
-    if (item.sku && item.quantity > 0) {
+    if (item.sku && (item.quantity > 0 || (item.freeQuantity || 0) > 0)) {
       totalPhysicalQty += item.quantity;
       totalFreeQty += item.freeQuantity || 0;
       const cur = loadMap.get(item.sku) || { quantity: 0, freeQuantity: 0, mrp: item.rate };
@@ -599,7 +599,10 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
       {
         partyCode: 'P001',
         partyName: 'Route Customer Workload',
-        items: allItems,
+        items: allItems.map((it) => ({
+          ...it,
+          quantity: Math.max(0, it.quantity - (it.freeQuantity || 0)),
+        })),
         totalAmount: calculatedTotal,
       }
     ],

@@ -137,14 +137,26 @@ export function WorkerRoutePage() {
   });
 
   // Query authoritative ledger stock for the picklist when closing route
-  const { data: stockCheck, isLoading: stockLoading, refetch: refetchStock } = useQuery({
+  const {
+    data: stockCheck,
+    isLoading: stockLoading,
+    isFetching: stockFetching,
+    isError: stockError,
+    refetch: refetchStock,
+  } = useQuery({
     queryKey: ['route-stock-check', picklist?.id],
     queryFn: () => getRouteStockCheck(picklist!.id),
     enabled: !!picklist?.id && showCheckIn,
   });
 
   // Query authoritative route financial breakdown
-  const { data: routeFinances, refetch: refetchFinances } = useQuery({
+  const {
+    data: routeFinances,
+    isLoading: financesLoading,
+    isFetching: financesFetching,
+    isError: financesError,
+    refetch: refetchFinances,
+  } = useQuery({
     queryKey: ['route-financial-breakdown', picklist?.id],
     queryFn: async () => {
       if (!picklist?.id) return { cash: 0, upi: 0, cheque: 0, credit: 0 };
@@ -468,6 +480,11 @@ export function WorkerRoutePage() {
   const { totalDiff, hasDiscrepancy, discrepantCount } = computeDiscrepancy();
 
   // Financial reconciliation calculations
+  const isCheckInLoading = stockLoading || stockFetching || financesLoading || financesFetching;
+  const hasCheckInDataError =
+    stockError || financesError || (!isCheckInLoading && (!stockCheck || !routeFinances));
+  const canSubmitCheckIn = !isCheckInLoading && !hasCheckInDataError && !!stockCheck && !!routeFinances;
+
   const expectedCashAmt = Number(routeFinances?.cash || 0);
   const expectedUpiAmt = Number(routeFinances?.upi || 0);
   const expectedChequeAmt = Number(routeFinances?.cheque || 0);
@@ -1029,6 +1046,27 @@ export function WorkerRoutePage() {
             {/* Step 2: Financial Reconciliation & Handover */}
             {checkInStep === 'finance' && (
               <div className="space-y-3 overflow-y-auto pr-1 flex-1">
+                {isCheckInLoading && (
+                  <div className="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 flex items-center gap-2 text-xs font-semibold text-blue-700 dark:text-blue-300">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Loading authoritative stock &amp; cash summary...</span>
+                  </div>
+                )}
+                {hasCheckInDataError && (
+                  <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 flex items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
+                    <span className="font-semibold">Failed to load stock or cash reconciliation data.</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        refetchStock();
+                        refetchFinances();
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold hover:bg-rose-700 cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
                 {/* 1. Authoritative Collections Breakdown */}
                 <div className="p-3 rounded-xl bg-surface-50 dark:bg-surface-900/60 border border-surface-200 dark:border-surface-700 space-y-2">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-surface-700 dark:text-surface-200">
@@ -1039,25 +1077,25 @@ export function WorkerRoutePage() {
                     <div className="p-2 rounded-lg bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700">
                       <div className="text-[10px] text-surface-400 font-medium uppercase">Cash Collected</div>
                       <div className="font-black text-sm text-emerald-600 dark:text-emerald-400">
-                        {formatCurrency(expectedCashAmt)}
+                        {isCheckInLoading ? 'Loading…' : formatCurrency(expectedCashAmt)}
                       </div>
                     </div>
                     <div className="p-2 rounded-lg bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700">
                       <div className="text-[10px] text-surface-400 font-medium uppercase">UPI Collected</div>
                       <div className="font-black text-sm text-blue-600 dark:text-blue-400">
-                        {formatCurrency(expectedUpiAmt)}
+                        {isCheckInLoading ? 'Loading…' : formatCurrency(expectedUpiAmt)}
                       </div>
                     </div>
                     <div className="p-2 rounded-lg bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700">
                       <div className="text-[10px] text-surface-400 font-medium uppercase">Cheques</div>
                       <div className="font-black text-sm text-purple-600 dark:text-purple-400">
-                        {formatCurrency(expectedChequeAmt)}
+                        {isCheckInLoading ? 'Loading…' : formatCurrency(expectedChequeAmt)}
                       </div>
                     </div>
                     <div className="p-2 rounded-lg bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700">
                       <div className="text-[10px] text-surface-400 font-medium uppercase">Credit Sales</div>
                       <div className="font-black text-sm text-amber-600 dark:text-amber-400">
-                        {formatCurrency(expectedCreditAmt)}
+                        {isCheckInLoading ? 'Loading…' : formatCurrency(expectedCreditAmt)}
                       </div>
                     </div>
                   </div>
@@ -1228,12 +1266,20 @@ export function WorkerRoutePage() {
                       }
                       closeRouteMut.mutate();
                     }}
-                    disabled={closeRouteMut.isPending}
+                    disabled={closeRouteMut.isPending || !canSubmitCheckIn}
                     className="w-full py-3 rounded-xl font-bold text-xs text-white bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50 transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-md"
                   >
                     {closeRouteMut.isPending ? (
                       <>
                         <Loader2 className="h-4 w-4 animate-spin" /> Submitting Route Check-In...
+                      </>
+                    ) : isCheckInLoading ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" /> Loading Stock &amp; Cash Data...
+                      </>
+                    ) : hasCheckInDataError ? (
+                      <>
+                        <AlertTriangle className="h-4 w-4" /> Cannot Finalize — Retry Loading Data Above
                       </>
                     ) : (hasDiscrepancy || hasCashDiscrepancy) ? (
                       <>

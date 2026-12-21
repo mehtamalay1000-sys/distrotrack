@@ -132,22 +132,29 @@ export async function deleteProduct(id: string): Promise<void> {
 
 // ── Product Master Operations ─────────────────────────────────────────
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidProductUuid(id: string | null | undefined): id is string {
+  return typeof id === 'string' && UUID_REGEX.test(id.trim());
+}
+
 /**
  * Pure lookup by SKU — returns existing product or null.
- * Normalizes SAP leading zeroes so variations of the same SKU match reliably.
+ * Normalizes SAP case, whitespace, and leading zeroes so variations of the same SKU match reliably.
  */
 export async function lookupProductBySku(sku: string): Promise<Product | null> {
-  const normalizedSku = sku.trim();
+  const normalizedSku = sku.trim().toUpperCase();
   if (!normalizedSku) return null;
 
   const unpaddedSku = normalizedSku.replace(/^0+/, '');
 
-  // 1. Try Supabase
+  // 1. Try Supabase (case-insensitive exact match)
   try {
     const { data } = await supabase
       .from('products')
       .select('*')
-      .eq('sku', normalizedSku)
+      .ilike('sku', normalizedSku)
+      .limit(1)
       .maybeSingle();
     if (data) return data as Product;
 
@@ -155,7 +162,8 @@ export async function lookupProductBySku(sku: string): Promise<Product | null> {
       const { data: unpaddedData } = await supabase
         .from('products')
         .select('*')
-        .eq('sku', unpaddedSku)
+        .ilike('sku', unpaddedSku)
+        .limit(1)
         .maybeSingle();
       if (unpaddedData) return unpaddedData as Product;
     }
@@ -215,11 +223,11 @@ export async function upsertProductBySku(
   mrp: number = 0,
   rate: number = 0
 ): Promise<Product> {
-  const normalizedSku = sku.trim();
+  const normalizedSku = sku.trim().toUpperCase();
 
-  // 1. Try exact lookup by SKU
+  // 1. Try exact/normalized lookup by SKU
   const existing = await lookupProductBySku(normalizedSku);
-  if (existing) {
+  if (existing && (isMockMode() || isValidProductUuid(existing.id))) {
     return existing;
   }
 
@@ -230,61 +238,63 @@ export async function upsertProductBySku(
   }
 
   if (masterEntry) {
-    // Found in SAP Master -> create verified product record
-    const finalSku = masterEntry.sku;
+    const finalSku = masterEntry.sku.trim().toUpperCase();
     const existingMaster = await lookupProductBySku(finalSku);
-    if (existingMaster) return existingMaster;
-
-    try {
-      const { data, error } = await supabase
-        .from('products')
-        .insert({
-          sku: finalSku,
-          name: masterEntry.name,
-          category: masterEntry.category,
-          mrp: masterEntry.mrp || mrp,
-          rate: rate > 0 ? rate : masterEntry.mrp,
-          unit: masterEntry.unit || 'pcs',
-          status: 'active',
-          brand: masterEntry.brand,
-          uom: masterEntry.uom,
-          sub_category: masterEntry.subCategory,
-          sub_brand: masterEntry.subBrand,
-          variant: masterEntry.variant,
-          ppg: masterEntry.ppg,
-          ppg_description: masterEntry.ppgDescription,
-          material_group: masterEntry.materialGroup,
-          prod_hierarchy: masterEntry.prodHierarchy,
-          is_sap_master: true,
-        })
-        .select()
-        .single();
-
-      if (!error && data) {
-        mockStore.saveProduct(data as Product);
-        return data as Product;
-      }
-    } catch {
-      // Fallback
+    if (existingMaster && (isMockMode() || isValidProductUuid(existingMaster.id))) {
+      return existingMaster;
     }
 
-    return mockStore.saveProduct({
+    // Use the authorized RPC first so RLS/audit/idempotency rules are respected
+    const rpcRes = await addUnmappedSapProduct({
       sku: finalSku,
       name: masterEntry.name,
       category: masterEntry.category,
+      subCategory: masterEntry.subCategory || null,
+      brand: masterEntry.brand,
+      subBrand: masterEntry.subBrand || null,
+      variant: masterEntry.variant || null,
+      ppg: masterEntry.ppg || null,
+      ppgDescription: masterEntry.ppgDescription || null,
+      materialGroup: masterEntry.materialGroup || null,
+      prodHierarchy: masterEntry.prodHierarchy || null,
       mrp: masterEntry.mrp || mrp,
       rate: rate > 0 ? rate : masterEntry.mrp,
-      unit: masterEntry.unit || 'pcs',
-      brand: masterEntry.brand,
       uom: masterEntry.uom,
-      is_sap_master: true,
-    });
+      unit: masterEntry.unit || 'pcs',
+    }, 'SAP_MASTER_AUTO_RESOLVE');
+
+    if (rpcRes.status === 'created' || rpcRes.status === 'already_exists') {
+      const resolved = await lookupProductBySku(finalSku);
+      if (resolved && (isMockMode() || isValidProductUuid(resolved.id))) {
+        return resolved;
+      }
+      if (rpcRes.product && (isMockMode() || isValidProductUuid(rpcRes.product.id))) {
+        return rpcRes.product;
+      }
+    }
+
+    if (isMockMode()) {
+      return mockStore.saveProduct({
+        sku: finalSku,
+        name: masterEntry.name,
+        category: masterEntry.category,
+        mrp: masterEntry.mrp || mrp,
+        rate: rate > 0 ? rate : masterEntry.mrp,
+        unit: masterEntry.unit || 'pcs',
+        brand: masterEntry.brand,
+        uom: masterEntry.uom,
+        is_sap_master: true,
+      });
+    }
+
+    throw new Error(
+      `UNRESOLVED_SKU: Failed to resolve database UUID for SAP Master SKU "${finalSku}" ("${masterEntry.name}")${rpcRes.error ? `: ${rpcRes.error}` : ''}`
+    );
   }
 
-  // 3. UNMAPPED SKU EXCEPTION: Do NOT guess or invent fake products!
-  console.warn(`[PRODUCT MASTER] Unmapped SKU detected in import: ${normalizedSku} ("${name}"). Exposing as exception.`);
+  // 3. UNMAPPED SKU EXCEPTION: Never emit synthetic "unmapped-*" IDs to UUID columns!
+  console.warn(`[PRODUCT MASTER] Unmapped SKU detected in import: ${normalizedSku} ("${name}"). Blocking persistence until mapped.`);
 
-  // Record exception in mockStore and Supabase
   mockStore.saveUnmappedSkuException({
     sku: normalizedSku,
     imported_product_name: name || null,
@@ -302,23 +312,27 @@ export async function upsertProductBySku(
     // Non-blocking
   }
 
-  // Create explicit UNMAPPED placeholder so operational records can link, clearly flagged
-  const unmappedProduct: Product = {
-    id: `unmapped-${normalizedSku}`,
-    sku: normalizedSku,
-    name: 'UNMAPPED SKU',
-    category: 'Unmapped',
-    mrp: mrp,
-    rate: rate,
-    unit: 'pcs',
-    status: 'inactive',
-    is_sap_master: false,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  };
+  if (isMockMode()) {
+    const unmappedProduct: Product = {
+      id: `unmapped-${normalizedSku}`,
+      sku: normalizedSku,
+      name: 'UNMAPPED SKU',
+      category: 'Unmapped',
+      mrp: mrp,
+      rate: rate,
+      unit: 'pcs',
+      status: 'inactive',
+      is_sap_master: false,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    mockStore.saveProduct(unmappedProduct);
+    return unmappedProduct;
+  }
 
-  mockStore.saveProduct(unmappedProduct);
-  return unmappedProduct;
+  throw new Error(
+    `UNRESOLVED_SKU: Product "${normalizedSku}" ("${name}") is not in Product Master. Add it via the Unmapped tab before importing.`
+  );
 }
 
 /**

@@ -267,7 +267,7 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
 
               if (srNo > 0 && description && numbers.length >= 2 && !isNonProductLabel(description)) {
                 // Extract quantity tokens strictly BEFORE the first float value
-                const { paidQty, freeQty } = extractQuantityTokens(remainder);
+                const { paidQty, freeQty } = extractQuantityTokens(remainder, numbers);
                 const netAmt = parseNumber(numbers[numbers.length - 2]);
 
                 // Resolve canonical SAP SKU, Name, and MRP via centralized resolution engine
@@ -283,7 +283,7 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
                 const item: ParsedInvoiceItem = {
                   sku: finalSku,
                   productName: finalName,
-                  quantity: paidQty > 0 ? paidQty : parseInt(numbers[numbers.length - 1], 10),
+                  quantity: (paidQty === 0 && freeQty > 0) ? 0 : (paidQty > 0 ? paidQty : parseInt(numbers[numbers.length - 1], 10)),
                   freeQuantity: freeQty,
                   mrp: finalMrp,
                   rate: rateDoz > 0 ? rateDoz / 12 : finalMrp,
@@ -584,11 +584,14 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
  * Only inspects integers occurring BEFORE the first float value (Gross Value / Taxable Value / CGST%).
  * This prevents trailing line integers like Total EA/IP from being misidentified as Free Qty.
  */
-function extractQuantityTokens(remainder: string): { paidQty: number; freeQty: number } {
-  // Find where the first decimal number (e.g. 368.83 or 2.5) begins
-  const match = remainder.match(/^([\d\s]+?)(?=\s+-?\d+\.\d+|\s*$)/);
+export function extractQuantityTokens(remainder: string, numbers?: string[]): { paidQty: number; freeQty: number } {
+  // Find where the first decimal number (e.g. 368.83 or 2.5) begins; allow '-' zero placeholders
+  const match = remainder.match(/^([\d\s-]+?)(?=\s+-?\d+\.\d+|\s*$)/);
   const qtyPrefix = match ? match[1].trim() : remainder.trim();
-  const ints = qtyPrefix.split(/\s+/).filter(s => /^\d+$/.test(s)).map(s => parseInt(s, 10));
+  const ints = qtyPrefix
+    .split(/\s+/)
+    .filter(s => /^(\d+|-)$/.test(s))
+    .map(s => (s === '-' ? 0 : parseInt(s, 10)));
 
   let cs = 0, doz = 0, ea = 0, free = 0;
 
@@ -608,7 +611,18 @@ function extractQuantityTokens(remainder: string): { paidQty: number; freeQty: n
     ea = ints[0];
   }
 
-  const paidQty = (cs * 144) + (doz * 12) + ea;
+  // Eliminate hardcoded cs * 144: in SAP INVOICE_LIST, the trailing integer token is Paid EA/IP
+  // (excluding Free EA/IP, and 0 on free-only rows). Never subtract freeQty from it.
+  const lastTok = numbers && numbers.length > 0 ? numbers[numbers.length - 1] : null;
+  const trailingPaidEaIp = lastTok && /^\d+$/.test(lastTok) ? parseInt(lastTok, 10) : null;
+  if (cs > 0) {
+    if (trailingPaidEaIp !== null) {
+      return { paidQty: trailingPaidEaIp, freeQty: free };
+    }
+    throw new Error(`Unresolved case-pack conversion: CS=${cs} without valid trailing Paid EA/IP token`);
+  }
+
+  const paidQty = (doz * 12) + ea;
   return { paidQty, freeQty: free };
 }
 
@@ -638,13 +652,13 @@ function parseItemFields(
   const productName = resolved.isCanonical && resolved.officialName ? resolved.officialName : getOfficialProductName(finalSku, rawProductName);
   const mrp = resolved.mrp > 0 ? resolved.mrp : parsedMrp;
 
-  const { paidQty, freeQty } = extractQuantityTokens(remainder);
+  const { paidQty, freeQty } = extractQuantityTokens(remainder, numbers);
   const netAmt = parseNumber(numbers[numbers.length - 2]);
 
   const item: ParsedInvoiceItem = {
     sku: finalSku,
     productName,
-    quantity: paidQty > 0 ? paidQty : parseInt(numbers[numbers.length - 1], 10),
+    quantity: (paidQty === 0 && freeQty > 0) ? 0 : (paidQty > 0 ? paidQty : parseInt(numbers[numbers.length - 1], 10)),
     freeQuantity: freeQty,
     mrp,
     rate: rateDoz > 0 ? rateDoz / 12 : mrp,

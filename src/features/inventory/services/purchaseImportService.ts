@@ -745,7 +745,7 @@ export async function confirmPurchaseImport(
     };
   }
 
-  const itemsPayload = preview.rows.map((r) => ({
+  const itemsPayload = actionableRows.map((r) => ({
     sku: r.sku,
     product_name: r.canonicalName || r.productName,
     quantity: r.receivedQty,
@@ -903,6 +903,7 @@ function executeMockPurchaseImport(
 
     // Insert authoritative INBOUND movement
     const movement = mockStore.addInventoryMovement({
+      occurred_at: r.grDate ? `${r.grDate}T00:00:00Z` : undefined,
       product_id: prod.id,
       sku: r.sku,
       movement_type: 'purchase_inward',
