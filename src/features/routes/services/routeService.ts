@@ -377,29 +377,81 @@ export const OFFICIAL_ROUTES = [
 ];
 
 export async function seedOfficialRoutes(): Promise<void> {
-  for (const r of OFFICIAL_ROUTES) {
-    try {
-      const { data: existing } = await supabase
-        .from('routes')
-        .select('id')
-        .eq('code', r.code)
-        .single();
-
+  if (isMockMode()) {
+    for (const r of OFFICIAL_ROUTES) {
+      const existing = mockStore.getRoutes().find((rt) => rt.code === r.code);
       if (existing) {
-        await supabase
-          .from('routes')
-          .update({ name: r.name, assigned_worker_id: r.worker_id })
-          .eq('id', existing.id);
+        mockStore.saveRoute({
+          ...existing,
+          name: r.name,
+          assigned_worker_id: r.worker_id,
+          status: 'active',
+        });
       } else {
-        await supabase.from('routes').insert({
+        mockStore.saveRoute({
           code: r.code,
           name: r.name,
           assigned_worker_id: r.worker_id,
           status: 'active',
         });
       }
-    } catch {
-      // ignore
+    }
+    return;
+  }
+
+  // Resolve real worker UUIDs from public.workers instead of using mock IDs ('w-mahindra', 'w-balu')
+  const { data: dbWorkers, error: workersErr } = await supabase
+    .from('workers')
+    .select('id, name');
+  if (workersErr) {
+    throw new Error(`Failed to load workers for official route sync: ${workersErr.message}`);
+  }
+
+  const findWorkerUuid = (mockKey: string): string | null => {
+    const list = dbWorkers ?? [];
+    if (mockKey === 'w-mahindra') {
+      return list.find((w) => /mahindra|mahendra/i.test(w.name))?.id ?? null;
+    }
+    if (mockKey === 'w-balu') {
+      return list.find((w) => /balu/i.test(w.name))?.id ?? null;
+    }
+    return null;
+  };
+
+  for (const r of OFFICIAL_ROUTES) {
+    const resolvedWorkerId = findWorkerUuid(r.worker_id);
+    const { data: existing, error: selErr } = await supabase
+      .from('routes')
+      .select('id')
+      .eq('code', r.code)
+      .maybeSingle();
+
+    if (selErr) {
+      throw new Error(`Failed to check route ${r.code}: ${selErr.message}`);
+    }
+
+    if (existing) {
+      const { error: updErr } = await supabase
+        .from('routes')
+        .update({
+          name: r.name,
+          assigned_worker_id: resolvedWorkerId,
+          status: 'active',
+        })
+        .eq('id', existing.id);
+      if (updErr) {
+        throw new Error(`Failed to update official route ${r.code}: ${updErr.message}`);
+      }
+    } else {
+      const { error: insErr } = await supabase.from('routes').insert({
+        code: r.code,
+        name: r.name,
+        assigned_worker_id: resolvedWorkerId,
+        status: 'active',
+      });
+      if (insErr) {
+        throw new Error(`Failed to insert official route ${r.code}: ${insErr.message}`);
+      }
     }
   }
 }

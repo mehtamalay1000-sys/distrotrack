@@ -430,66 +430,44 @@ export async function confirmImportToDatabase(
     return picklistRecord;
   }
 
-  // 1. Ensure Route exists cleanly (avoid .single() PGRST116 on 0 or >1 rows)
+  // 1. Resolve Route against existing Route Master without polluting it with combined/ad-hoc SAP routes
   let routeId: string | null = null;
   const targetRouteCode = (picklist.routeCode || 'R-SAP').trim();
+  const isCombinedRoute = targetRouteCode.includes(',') || (picklist.routeName || '').includes(',');
+  const normalizeRouteToken = (raw: string): string => {
+    let tok = raw.trim().toUpperCase().replace(/^VAN\s*1?\s*_?\s*/, '');
+    if (tok.includes('/')) tok = tok.split('/')[0];
+    tok = tok.replace(/[^A-Z0-9]+/g, '');
+    if (tok === 'AASHVI') tok = 'AASHVI1';
+    return tok;
+  };
   try {
-    const { data: routeRows, error: routeQueryErr } = await supabase
+    const { data: allRoutes, error: routeQueryErr } = await supabase
       .from('routes')
-      .select('id, code, name')
-      .eq('code', targetRouteCode)
-      .limit(2);
+      .select('id, code, name, status, assigned_worker_id');
 
     if (routeQueryErr) {
       throw new Error(`Route lookup failed for "${targetRouteCode}": ${routeQueryErr.message}`);
     }
-    if (routeRows && routeRows.length > 1) {
-      throw new Error(`AMBIGUOUS_ROUTE: Multiple routes matched code "${targetRouteCode}". Resolve duplicate route codes before importing.`);
-    }
 
-    if (routeRows && routeRows.length === 1) {
-      routeId = routeRows[0].id;
-      if (assignedWorkerId) {
-        const { error: routeUpdErr } = await supabase
-          .from('routes')
-          .update({ assigned_worker_id: assignedWorkerId })
-          .eq('id', routeId);
-        if (routeUpdErr) {
-          throw new Error(`Failed to assign worker to route "${targetRouteCode}": ${routeUpdErr.message}`);
-        }
-      }
-    } else {
-      const { data: newRoute, error: newRouteErr } = await supabase
-        .from('routes')
-        .insert({
-          code: targetRouteCode,
-          name: picklist.routeName || 'SAP Imported Route',
-          assigned_worker_id: assignedWorkerId || null,
-          status: 'active',
-        })
-        .select('id')
-        .single();
-      if (newRouteErr || !newRoute) {
-        throw new Error(`Failed to create route "${targetRouteCode}": ${newRouteErr?.message || 'Unknown error'}`);
-      }
-      routeId = newRoute.id;
+    const activeRoutes = (allRoutes ?? []).filter((r) => r.status === 'active');
+    const tokens = (isCombinedRoute ? targetRouteCode.split(',') : [targetRouteCode])
+      .map(normalizeRouteToken)
+      .filter(Boolean);
+
+    const matched = activeRoutes.find((r) => {
+      const rNorm = normalizeRouteToken(r.code);
+      return tokens.includes(rNorm) && (!assignedWorkerId || r.assigned_worker_id === assignedWorkerId);
+    }) ?? activeRoutes.find((r) => tokens.includes(normalizeRouteToken(r.code)));
+
+    if (matched) {
+      routeId = matched.id;
     }
   } catch (routeErr) {
     if (isMockMode()) {
       const existingMock = mockStore.getRoutes().find((r) => r.code === targetRouteCode);
       if (existingMock) {
         routeId = existingMock.id;
-        if (assignedWorkerId) {
-          mockStore.saveRoute({ id: routeId, assigned_worker_id: assignedWorkerId });
-        }
-      } else {
-        const createdRoute = mockStore.saveRoute({
-          code: targetRouteCode,
-          name: picklist.routeName || 'SAP Imported Route',
-          assigned_worker_id: assignedWorkerId || null,
-          status: 'active',
-        });
-        routeId = createdRoute.id;
       }
     } else {
       throw routeErr;
@@ -512,7 +490,13 @@ export async function confirmImportToDatabase(
         total_items: picklist.totalItems,
         total_parties: partyCount,
         notes: `Imported via SAP PDF. Matched ${matchResult.matchedCount} bills.`,
-        sap_raw_data: JSON.stringify({ picklistNumber: picklist.picklistNumber, routeCode: picklist.routeCode, billingDate: sapBillingDate }),
+        sap_raw_data: JSON.stringify({
+          picklistNumber: picklist.picklistNumber,
+          routeCode: picklist.routeCode,
+          routeName: picklist.routeName,
+          isCombinedRoute,
+          billingDate: sapBillingDate,
+        }),
       })
       .select()
       .single();
@@ -622,7 +606,7 @@ export async function confirmImportToDatabase(
       processedBatchInvoiceNumbers.add(normNo);
     }
 
-    const party = await upsertPartyByCode(pair.partyCode, pair.partyName, routeId || undefined);
+    const party = await upsertPartyByCode(pair.partyCode, pair.partyName, (!isCombinedRoute && routeId) ? routeId : undefined);
 
     let invoiceId: string | null = null;
     if (pair.invoice) {
