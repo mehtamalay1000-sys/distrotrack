@@ -406,7 +406,7 @@ export function ProductsPage({ defaultTab }: ProductsPageProps) {
   }, []);
 
   return (
-    <div className="space-y-5 max-w-full overflow-x-hidden">
+    <div className="space-y-5 max-w-full overflow-x-clip">
       <PageHeader
         title="Products & Inventory"
         description="FMCG Product Master Catalog and Real-Time Authoritative Inventory Ledger"
