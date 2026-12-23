@@ -462,6 +462,25 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
         break;
       }
 
+      // Check for product load table "Total:" footer row BEFORE checking table end marker,
+      // including on footer-only continuation pages where no product rows appear on that page.
+      // Uses PDF column X-coordinates so blank CS/DZ/EA/IP/Free/Returns columns never shift totals.
+      if (/^total\s*:/i.test(line) && (inProductTable || pageProductColumns !== null || lastProductColumns !== null)) {
+        const footerTotals = parseProductTableFooterTotals(
+          page.items,
+          pageProductColumns || lastProductColumns,
+          line
+        );
+        if (footerTotals.freeQty !== null) {
+          printedLoadFreeQty = footerTotals.freeQty;
+        }
+        if (footerTotals.totalQty !== null) {
+          printedLoadTotalQty = footerTotals.totalQty;
+        }
+        inProductTable = false;
+        continue;
+      }
+
       // Detect product table header
       if (!inProductTable) {
         // Look for the table header row containing column names like
@@ -486,24 +505,6 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
         }
 
         if (!inProductTable) continue;
-      }
-
-      // Check for product load table "Total:" footer row BEFORE checking table end marker.
-      // Uses PDF column X-coordinates so blank CS/DZ/EA/IP/Free/Returns columns never shift totals.
-      if (/^total\s*:/i.test(line)) {
-        const footerTotals = parseProductTableFooterTotals(
-          page.items,
-          pageProductColumns || lastProductColumns,
-          line
-        );
-        if (footerTotals.freeQty !== null) {
-          printedLoadFreeQty = footerTotals.freeQty;
-        }
-        if (footerTotals.totalQty !== null) {
-          printedLoadTotalQty = footerTotals.totalQty;
-        }
-        inProductTable = false;
-        continue;
       }
 
       // Check for table end markers
