@@ -12,6 +12,7 @@ import { parsePicklist } from '../parsers/picklistParser';
 import { parseBills } from '../parsers/billsParser';
 import { matchInvoices, matchPicklistProducts } from '../parsers/matcher';
 import { confirmImportToDatabase, validateSapPartiesForImport, type SapPartyValidationItem } from '../services/importService';
+import { resolveCanonicalProductIdentity } from '@/features/products/services/skuResolutionService';
 import { addUnmappedSapProduct, updateProduct } from '@/features/products/services/productService';
 import {
   parseHistoricalSalesWorkbook,
@@ -61,6 +62,7 @@ export function ImportPage() {
   const [skuStatusFilter, setSkuStatusFilter] = useState<'all' | SkuMatchStatus>('all');
   const [addingSku, setAddingSku] = useState<string | null>(null);
   const [partyConflicts, setPartyConflicts] = useState<SapPartyValidationItem[]>([]);
+  const [cancelledReturnConfirmed, setCancelledReturnConfirmed] = useState(false);
 
   // Historical sales file upload & discovery modal state
   const [uploadingSales, setUploadingSales] = useState(false);
@@ -77,11 +79,22 @@ export function ImportPage() {
   const invoiceSkuMismatch =
     parsedPicklist?.validation?.checks?.invoiceSkusReconciled === false;
   const hasPartyConflicts = partyConflicts.length > 0;
+  const fullCancelledList = (parsedPicklist?.cancelledInvoices || []).filter((c) => c.cancellationType === 'full');
+  const activeBillsQty = (parsedBills?.invoices || []).reduce(
+    (s, inv) => s + (inv.items || []).reduce((a, it) => a + (Number(it.quantity) || 0) + (Number(it.freeQuantity) || 0), 0),
+    0
+  );
+  const loadedPhysicalQty = parsedPicklist?.totalPhysicalQty ?? 0;
+  const expectedReturnQty = parsedBills?.invoices?.length
+    ? Math.max(0, loadedPhysicalQty - activeBillsQty)
+    : 0;
+  const needsCancelledReturnAck = fullCancelledList.length > 0 && expectedReturnQty > 0;
   const validationBlocked =
     unresolvedSkuCount > 0 ||
     physicalQtyMismatch ||
     invoiceSkuMismatch ||
     hasPartyConflicts ||
+    (needsCancelledReturnAck && !cancelledReturnConfirmed) ||
     ((parsedPicklist?.validation?.status === 'mismatch' ||
       parsedPicklist?.validation?.status === 'unverified') &&
       ackedPicklist !== parsedPicklist?.picklistNumber);
@@ -119,6 +132,7 @@ export function ImportPage() {
     setMatchResult(null);
     setProductMatchResult(null);
     setPartyConflicts([]);
+    setCancelledReturnConfirmed(false);
 
     try {
       toast.info('Parsing SAP Picklist PDF…');
@@ -508,6 +522,89 @@ export function ImportPage() {
                   <li key={`${c.party_code}-${idx}`}>{c.reason || `${c.party_code}: ${c.party_name} vs ${c.db_name}`}</li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {fullCancelledList.length > 0 && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/30 dark:text-amber-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold flex items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>SAP Cancelled Invoice & Physical Return Reconciliation</span>
+                </div>
+                <span className="text-xs font-mono">
+                  Refs: {parsedPicklist.totalInvoiceReferences ?? parsedPicklist.parties.length} • Active: {parsedPicklist.activeInvoiceCount ?? matchResult.matchedCount} • Cancelled: {fullCancelledList.length}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                <div className="rounded-lg bg-white/70 dark:bg-surface-900/50 p-2">
+                  <div className="text-surface-500">Active Sales</div>
+                  <div className="font-bold">{formatCurrency(parsedPicklist.totalAmount)}</div>
+                </div>
+                <div className="rounded-lg bg-white/70 dark:bg-surface-900/50 p-2">
+                  <div className="text-surface-500">Cancel Adj. / Residual</div>
+                  <div className="font-bold">
+                    {formatCurrency(parsedPicklist.cancelledAdjustmentTotal ?? 0)} / {formatCurrency(parsedPicklist.cancelledResidualTotal ?? 0)}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white/70 dark:bg-surface-900/50 p-2">
+                  <div className="text-surface-500">Loaded / Active Billed</div>
+                  <div className="font-bold">{loadedPhysicalQty} / {activeBillsQty} units</div>
+                </div>
+                <div className="rounded-lg bg-white/70 dark:bg-surface-900/50 p-2">
+                  <div className="text-surface-500">Expected Return</div>
+                  <div className="font-bold">{expectedReturnQty} units</div>
+                </div>
+              </div>
+              <ul className="text-xs space-y-1">
+                {fullCancelledList.map((c) => (
+                  <li key={c.invoiceNumber}>
+                    <strong>{c.partyCode} — {c.partyName}</strong> • Invoice <code>{c.invoiceNumber}</code> / Ref <code>{c.cancellationRef || 'NPS'}</code>: Original {formatCurrency(c.originalAmount)}, Cancel {formatCurrency(c.cancellationAmount)}, Residual {formatCurrency(c.netPayable)} (excluded from deliveries & ledger)
+                  </li>
+                ))}
+              </ul>
+              {(() => {
+                const billedBySku = new Map<string, number>();
+                for (const inv of parsedBills?.invoices || []) {
+                  for (const it of inv.items || []) {
+                    const res = resolveCanonicalProductIdentity(it.sku, it.productName, it.rate || it.mrp);
+                    const s = (res.isCanonical && res.canonicalSku ? res.canonicalSku : it.sku).trim().toUpperCase();
+                    billedBySku.set(s, (billedBySku.get(s) || 0) + (Number(it.quantity) || 0) + (Number(it.freeQuantity) || 0));
+                  }
+                }
+                const retRows = (parsedPicklist.loadItems || [])
+                  .map((li) => {
+                    const s = li.sku.trim().toUpperCase();
+                    const billed = billedBySku.get(s) || 0;
+                    return { sku: s, loaded: li.quantity, billed, ret: li.quantity - billed };
+                  })
+                  .filter((r) => r.ret > 0);
+                return retRows.length > 0 && expectedReturnQty > 0 ? (
+                  <div className="text-xs">
+                    <div className="font-semibold mb-1">Expected SKU Return Breakdown ({retRows.reduce((a, b) => a + b.ret, 0)} units):</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {retRows.slice(0, 12).map((r) => (
+                        <span key={r.sku} className="px-2 py-0.5 rounded bg-white/80 dark:bg-surface-900/60 font-mono">
+                          {r.sku}: {r.ret} ({r.loaded}-{r.billed})
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null;
+              })()}
+              {needsCancelledReturnAck && (
+                <label className="flex items-start gap-2 text-xs font-medium cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={cancelledReturnConfirmed}
+                    onChange={(e) => setCancelledReturnConfirmed(e.target.checked)}
+                    className="mt-0.5 rounded border-amber-500"
+                  />
+                  <span>
+                    Confirm these {expectedReturnQty} unbilled units were physically loaded and returned from the shop (not a pre-loading cancellation).
+                  </span>
+                </label>
+              )}
             </div>
           )}
 
@@ -994,6 +1091,8 @@ export function ImportPage() {
             const exactBlockReason =
               hasPartyConflicts
                 ? `Blocked: ${partyConflicts.length} customer identity conflict(s): ${partyConflicts[0]?.reason || partyConflicts[0]?.party_code}`
+                : needsCancelledReturnAck && !cancelledReturnConfirmed
+                  ? `Confirm the ${expectedReturnQty}-unit physical return for cancelled invoice(s) above to enable Confirm & Save.`
                 : unresolvedSkuCount > 0
                 ? `Blocked: ${unresolvedSkuCount} Unmapped / Historical SKU(s) must be resolved in the Product / SKU Matching tab.`
                 : physicalQtyMismatch

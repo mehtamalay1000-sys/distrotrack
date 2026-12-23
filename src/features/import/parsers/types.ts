@@ -11,11 +11,27 @@ export interface ParsedPicklistItem {
   rawText?: string;
 }
 
+export interface ParsedCancelledInvoice {
+  partyCode: string;
+  partyName: string;
+  invoiceNumber: string;
+  cancellationRef: string;
+  originalAmount: number;
+  cancellationAmount: number;
+  netPayable: number;
+  cancellationType: 'full' | 'partial';
+}
+
 export interface ParsedPicklistParty {
   partyCode: string;
   partyName: string;
   items: ParsedPicklistItem[];
   totalAmount: number;
+  invoiceNumber?: string;
+  isCancelled?: boolean;
+  cancellationRef?: string;
+  originalAmount?: number;
+  cancellationAmount?: number;
 }
 
 export interface ParsedPicklistLoadItem {
@@ -34,6 +50,9 @@ export interface PicklistVerificationChecks {
   billsCountMatchesPicklist: boolean | null;
   physicalQtyMatchesPrintedTotal?: boolean | null;
   invoiceSkusReconciled?: boolean | null;
+  cancelledCount?: number;
+  cancelledResidualTotal?: number;
+  activeTotal?: number;
 }
 
 /**
@@ -83,6 +102,13 @@ export interface ParsedPicklist {
   totalFreeQty?: number;
   totalPhysicalQty?: number;
   uniqueSkuCount?: number;
+  cancelledInvoices?: ParsedCancelledInvoice[];
+  totalInvoiceReferences?: number;
+  activeInvoiceCount?: number;
+  cancelledInvoiceCount?: number;
+  cancelledOriginalTotal?: number;
+  cancelledAdjustmentTotal?: number;
+  cancelledResidualTotal?: number;
 }
 
 export interface ParsedInvoiceItem {
@@ -134,7 +160,8 @@ export interface MatchPair {
   partyName: string;
   picklistParty?: ParsedPicklistParty;
   invoice?: ParsedInvoice;
-  status: 'matched' | 'missing_bill' | 'unexpected_bill' | 'discrepancy';
+  status: 'matched' | 'missing_bill' | 'unexpected_bill' | 'discrepancy' | 'cancelled';
+  cancellationInfo?: ParsedCancelledInvoice;
   notes?: string[];
 }
 
@@ -142,6 +169,7 @@ export interface MatchResult {
   picklistNumber: string;
   pairs: MatchPair[];
   matchedCount: number;
+  cancelledCount?: number;
   missingBillsCount: number;
   unexpectedBillsCount: number;
   discrepanciesCount: number;
