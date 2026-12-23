@@ -965,28 +965,62 @@ export function ImportPage() {
           )}
 
           {/* Final Commit Button */}
-          <div className="flex justify-end p-4 bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl">
-            <Button
-              size="lg"
-              loading={importMutation.isPending}
-              disabled={!deliveryDate || !assignedWorkerId || validationBlocked}
-              onClick={() => importMutation.mutate()}
-              icon={<CheckCircle2 className="h-5 w-5" />}
-            >
-              {unresolvedSkuCount > 0
-                ? `Resolve ${unresolvedSkuCount} Unmapped / Historical SKU(s) in Product Matching Tab to Continue`
-                : validationBlocked
-                  ? 'Resolve the Picklist Check Above to Continue'
-                : !deliveryDate && !assignedWorkerId
-                ? 'Select Delivery Date & Worker to Continue'
-                : !deliveryDate
-                  ? 'Select Delivery Date to Continue'
-                  : !assignedWorkerId
-                    ? 'Select Delivery Worker to Continue'
-                    : `Confirm & Save for ${new Date(deliveryDate + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}`
-              }
-            </Button>
-          </div>
+          {(() => {
+            const exactBlockReason =
+              unresolvedSkuCount > 0
+                ? `Blocked: ${unresolvedSkuCount} Unmapped / Historical SKU(s) must be resolved in the Product / SKU Matching tab.`
+                : physicalQtyMismatch
+                  ? parsedPicklist?.validation?.checks?.physicalQtyMatchesPrintedTotal === false
+                    ? `Blocked: Physical quantity mismatch (${parsedPicklist.totalPhysicalQty ?? 0} parsed vs ${parsedPicklist.printedLoadTotalQty ?? '—'} SAP Total).`
+                    : `Blocked: SAP printed physical Total row not found (${parsedPicklist?.totalPhysicalQty ?? 0} units parsed).`
+                  : validationBlocked
+                    ? `Blocked: ${parsedPicklist?.validation?.issues?.[0] || 'Acknowledge or resolve the picklist validation check above.'}`
+                    : !deliveryDate && !assignedWorkerId
+                      ? 'Select Delivery Date and Delivery Worker to enable Confirm & Save.'
+                      : !deliveryDate
+                        ? 'Select Delivery Date to enable Confirm & Save.'
+                        : !assignedWorkerId
+                          ? 'Select Delivery Worker to enable Confirm & Save.'
+                          : null;
+
+            return (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 rounded-xl">
+                <div className="text-xs font-medium text-surface-600 dark:text-surface-300">
+                  {exactBlockReason ? (
+                    <span className="text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+                      <AlertTriangle className="h-4 w-4 flex-shrink-0" />
+                      {exactBlockReason}
+                    </span>
+                  ) : (
+                    <span className="text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                      <CheckCircle2 className="h-4 w-4 flex-shrink-0" />
+                      All picklist, invoice, physical quantity, and SKU checks passed. Ready to save.
+                    </span>
+                  )}
+                </div>
+                <Button
+                  size="lg"
+                  loading={importMutation.isPending}
+                  disabled={!deliveryDate || !assignedWorkerId || validationBlocked}
+                  onClick={() => importMutation.mutate()}
+                  icon={<CheckCircle2 className="h-5 w-5" />}
+                >
+                  {unresolvedSkuCount > 0
+                    ? `Resolve ${unresolvedSkuCount} Unmapped / Historical SKU(s) to Continue`
+                    : validationBlocked
+                      ? 'Resolve Validation Issue to Continue'
+                      : !deliveryDate && !assignedWorkerId
+                        ? 'Select Delivery Date & Worker to Continue'
+                        : !deliveryDate
+                          ? 'Select Delivery Date to Continue'
+                          : !assignedWorkerId
+                            ? 'Select Delivery Worker to Continue'
+                            : `Confirm & Save for ${new Date(deliveryDate + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}`
+                  }
+                </Button>
+              </div>
+            );
+          })()}
         </div>
       )}
 

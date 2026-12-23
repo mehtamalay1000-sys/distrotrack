@@ -126,7 +126,7 @@ export async function matchPicklistProducts(
         productName: resolvedMetaName,
         category: resolvedMetaCat,
         picklistTotalQty: agg.totalQty,
-        picklistMrp: Number(masterEntry.mrp || 0) || picklistRate,
+        picklistMrp: picklistRate || Number(masterEntry.mrp || 0) || undefined,
         picklistRate: picklistRate || Number(masterEntry.rate || 0) || undefined,
         picklistRowsCount: agg.rowCount,
         status: 'unmapped',
