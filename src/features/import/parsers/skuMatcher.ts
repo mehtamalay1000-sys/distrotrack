@@ -104,8 +104,37 @@ export async function matchPicklistProducts(
 
     // LEVEL 1: Check Official Product Master
     let masterEntry: any = await lookupProductBySku(normSku);
+    const verifiedStaticEntry = findProductMasterEntry(normSku);
     if (!masterEntry) {
-      masterEntry = findProductMasterEntry(normSku);
+      masterEntry = verifiedStaticEntry;
+    }
+
+    const isPlaceholderMaster =
+      !!masterEntry &&
+      (!masterEntry.name ||
+        /^unmapped(\s+sku)?$/i.test(String(masterEntry.name).trim()) ||
+        /^unknown(\s+product)?$/i.test(String(masterEntry.name).trim()));
+
+    if (masterEntry && isPlaceholderMaster) {
+      const resolvedMetaName = verifiedStaticEntry?.name || picklistName;
+      const resolvedMetaCat = verifiedStaticEntry?.category || category || 'General';
+      notes.push(
+        `Existing Product Master record (UUID preserved) has placeholder name "${masterEntry.name || 'UNMAPPED SKU'}". Update metadata before importing.`
+      );
+      skuResults.push({
+        sku: normSku,
+        productName: resolvedMetaName,
+        category: resolvedMetaCat,
+        picklistTotalQty: agg.totalQty,
+        picklistMrp: Number(masterEntry.mrp || 0) || picklistRate,
+        picklistRate: picklistRate || Number(masterEntry.rate || 0) || undefined,
+        picklistRowsCount: agg.rowCount,
+        status: 'unmapped',
+        source: 'product_master',
+        productMasterEntry: masterEntry,
+        notes,
+      });
+      continue;
     }
 
     if (masterEntry) {

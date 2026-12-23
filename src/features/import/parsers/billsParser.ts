@@ -315,7 +315,12 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
                   console.log(`[BILLS PARSER]   Reason: ${validationError}`);
                 } else {
                   const duplicate = currentInvoice.items.find(
-                    i => i.productName === item.productName && i.quantity === item.quantity && i.freeQuantity === item.freeQuantity
+                    i =>
+                      i.productName === item.productName &&
+                      i.quantity === item.quantity &&
+                      i.freeQuantity === item.freeQuantity &&
+                      Math.abs((i.mrp || 0) - (item.mrp || 0)) < 0.01 &&
+                      Math.abs((i.amount || 0) - (item.amount || 0)) < 0.01
                   );
                   if (!duplicate) {
                     currentInvoice.items.push(item);

@@ -32,6 +32,7 @@ export interface PicklistVerificationChecks {
   invoiceCountMatchesFooter: boolean | null;
   parsedMatchesBillsTotal: boolean | null;
   billsCountMatchesPicklist: boolean | null;
+  physicalQtyMatchesPrintedTotal?: boolean | null;
 }
 
 /**

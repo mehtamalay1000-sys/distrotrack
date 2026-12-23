@@ -305,7 +305,10 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
 
   console.log('[PICKLIST PARSER] === STARTING PRODUCT TABLE EXTRACTION ===');
 
+  let inInvoiceSection = false;
+
   for (const page of pages) {
+    if (inInvoiceSection) break;
     let inProductTable = false;
     let tableHeaderFound = false;
 
@@ -315,10 +318,16 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
       const rawLine = page.lines[lineIdx];
       const line = normalizeText(rawLine);
 
+      if (/list\s*of\s*invoice/i.test(line)) {
+        inInvoiceSection = true;
+        inProductTable = false;
+        break;
+      }
+
       // Detect product table header
       if (!inProductTable) {
         // Look for the table header row containing column names like
-        // "Sr.No Material Description MRP ..." or similar SAP picklist table headers
+        // "Sr.No Material Description MRP ..." or split "Product Code Product Description MRP ..."
         if (isProductTableHeader(line)) {
           inProductTable = true;
           tableHeaderFound = true;
@@ -326,16 +335,14 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
           continue;
         }
 
-        // Alternative: detect the start of numbered product rows without explicit header
-        // If we see a line that starts with "1 " followed by a valid-looking SKU,
-        // this is likely the first product row (some SAP PDFs omit explicit headers on continuation pages)
-        const firstRowMatch = line.match(/^1\s+([A-Z0-9]{6,12})\s+/i);
-        if (firstRowMatch && isValidSKU(firstRowMatch[1])) {
-          // Verify this looks like a product row by checking for numeric values after the text
-          const hasNumericValues = /\d+\.\d{2}/.test(line);
-          if (hasNumericValues) {
+        // Alternative: detect ANY numbered product row (1, 48, 95, ...) with a valid SKU & MRP float
+        // so multi-page product tables (Page 2, 3, 4+) are parsed dynamically even when headers wrap.
+        const anyNumberedRowMatch = line.match(/^(\d{1,4})\s+([A-Z0-9][A-Z0-9-]{4,14})\s+(.+)$/i);
+        if (anyNumberedRowMatch && parseInt(anyNumberedRowMatch[1], 10) > 0 && isValidSKU(anyNumberedRowMatch[2])) {
+          const hasNumericValues = /\d+\.\d{2}/.test(anyNumberedRowMatch[3]);
+          if (hasNumericValues && !isNonProductLabel(line)) {
             inProductTable = true;
-            console.log(`[PICKLIST PARSER] Inferred table start at page ${page.pageNumber}, line ${lineIdx + 1} (first numbered row): "${line}"`);
+            console.log(`[PICKLIST PARSER] Inferred table start at page ${page.pageNumber}, line ${lineIdx + 1} (row ${anyNumberedRowMatch[1]}): "${line}"`);
             // Don't continue; process this line as a product row below
           }
         }
@@ -558,9 +565,6 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
     warnings.push('No valid product rows found in the picklist product table. Check the PDF structure and console debug output.');
   }
 
-  validation.issues.forEach(issue => warnings.push(`Invoice table check: ${issue}`));
-  console.log(`[PICKLIST PARSER] Invoice table check: ${validation.status} (${validation.rowCount} rows, parsed \u20B9${validation.parsedTotal}, printed ${validation.printedTotal ?? 'n/a'})`);
-
   const parties = Array.from(partyMap.values());
   // Never substitute totalValueFromHeader blindly over parsed invoice rows;
   // use parsed rows sum (and report any discrepancy via validation).
@@ -569,7 +573,7 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
       ? Math.round(parties.reduce((sum, p) => sum + p.totalAmount, 0) * 100) / 100
       : totalValueFromHeader;
 
-  // Stage 4B: Preserve Page 1 aggregate physical load data (Commercial + Free EA/IP)
+  // Stage 4B: Preserve aggregate physical load data across all product pages (Commercial + Free EA/IP)
   const loadMap = new Map<string, { quantity: number; freeQuantity: number; mrp?: number }>();
   let totalPhysicalQty = 0;
   let totalFreeQty = 0;
@@ -589,6 +593,22 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
     freeQuantity: v.freeQuantity,
     mrp: v.mrp,
   }));
+
+  // Reconcile parsed physical & free quantities against SAP's printed picking-list grand total
+  validation = validateInvoiceTable({
+    rowNets: invoiceTable.rowNets,
+    lastSrNo: invoiceTable.lastSrNo,
+    printedTotals: invoiceTable.printedTotals,
+    footerTotalValue: totalValueFromHeader > 0 ? totalValueFromHeader : null,
+    expectedInvoiceCount: footerInvoiceCount,
+    parsedPhysicalQty: totalPhysicalQty,
+    printedLoadTotalQty,
+    parsedFreeQty: totalFreeQty,
+    printedLoadFreeQty,
+  });
+
+  validation.issues.forEach(issue => warnings.push(`Invoice table check: ${issue}`));
+  console.log(`[PICKLIST PARSER] Invoice table check: ${validation.status} (${validation.rowCount} rows, parsed \u20B9${validation.parsedTotal}, printed ${validation.printedTotal ?? 'n/a'}, qty ${totalPhysicalQty}/${printedLoadTotalQty ?? 'n/a'})`);
 
   return {
     picklistNumber,
