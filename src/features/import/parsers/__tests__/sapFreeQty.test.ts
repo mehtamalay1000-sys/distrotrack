@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { extractQuantityTokens } from '../billsParser';
-import { validateProductRow } from '../helpers';
+import { detectProductTableColumns, parseProductTableFooterTotals } from '../picklistParser';
+import { validateProductRow, type PDFTextItem } from '../helpers';
 
 // 1. Free-only SKU with zeros: 0 CS, 0 DZ, 0 EA, 3 Free
 {
@@ -81,4 +82,66 @@ import { validateProductRow } from '../helpers';
   assert.equal(r.freeQty, 0);
 }
 
-console.log('SAP_FREE_QTY_REGRESSION_6_OF_6_PASSED');
+// 7. Coordinate-based SAP Picklist footer parsing handles blank CS/DZ/EA/Free/Returns columns
+{
+  const stdHeader: PDFTextItem[] = [
+    { text: 'MRP', x: 261, y: 705 },
+    { text: 'Returns/Cancellation Qty', x: 460, y: 705 },
+    { text: 'Total EA/IP', x: 566, y: 706 },
+    { text: 'CS', x: 298, y: 689 },
+    { text: 'DZ', x: 328, y: 689 },
+    { text: 'EA/IP', x: 358, y: 689 },
+    { text: 'Free EA/', x: 386, y: 693 },
+    { text: 'Total EA/I', x: 409, y: 689 },
+    { text: 'CS', x: 454, y: 689 },
+    { text: 'DZ', x: 484, y: 689 },
+    { text: 'EA/IP', x: 511, y: 689 },
+    { text: 'Free EA/IP', x: 540, y: 690 },
+  ];
+  const cols = detectProductTableColumns(stdHeader);
+  assert.ok(cols && cols.length >= 9);
+
+  // 7a. Blank CS column (W037P5002: Total: 62 161 39 944 944)
+  const blankCsItems: PDFTextItem[] = [
+    { text: 'Total:', x: 228, y: 88 },
+    { text: '62', x: 329, y: 88 },
+    { text: '161', x: 360, y: 88 },
+    { text: '39', x: 392, y: 88 },
+    { text: '944', x: 420, y: 88 },
+    { text: '944', x: 572, y: 88 },
+  ];
+  assert.deepEqual(
+    parseProductTableFooterTotals(blankCsItems, cols, 'Total: 62 161 39 944 944'),
+    { freeQty: 39, totalQty: 944 }
+  );
+
+  // 7b. Zero-free picklist (blank Free EA/IP column)
+  const zeroFreeItems: PDFTextItem[] = [
+    { text: 'Total:', x: 228, y: 88 },
+    { text: '2', x: 302, y: 88 },
+    { text: '10', x: 329, y: 88 },
+    { text: '5', x: 360, y: 88 },
+    { text: '413', x: 420, y: 88 },
+    { text: '413', x: 572, y: 88 },
+  ];
+  assert.deepEqual(
+    parseProductTableFooterTotals(zeroFreeItems, cols, 'Total: 2 10 5 413 413'),
+    { freeQty: 0, totalQty: 413 }
+  );
+
+  // 7c. Blank DZ & EA/IP with Returns populated
+  const blankDzEaWithReturns: PDFTextItem[] = [
+    { text: 'Total:', x: 228, y: 88 },
+    { text: '1', x: 302, y: 88 },
+    { text: '12', x: 392, y: 88 },
+    { text: '156', x: 420, y: 88 },
+    { text: '6', x: 511, y: 88 },
+    { text: '150', x: 572, y: 88 },
+  ];
+  assert.deepEqual(
+    parseProductTableFooterTotals(blankDzEaWithReturns, cols, 'Total: 1 12 156 6 150'),
+    { freeQty: 12, totalQty: 150 }
+  );
+}
+
+console.log('SAP_FREE_QTY_REGRESSION_7_OF_7_PASSED');
