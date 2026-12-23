@@ -20,6 +20,14 @@ export interface InvoiceTableCheckInput {
   footerTotalValue?: number | null;
   /** Page 1 footer "No. of Invoices : N" when present */
   expectedInvoiceCount?: number | null;
+  /** Sum of physical quantities (paid + free) across all parsed product rows */
+  parsedPhysicalQty?: number | null;
+  /** SAP's printed picking-list grand total physical quantity */
+  printedLoadTotalQty?: number | null;
+  /** Sum of free quantities across all parsed product rows */
+  parsedFreeQty?: number | null;
+  /** SAP's printed picking-list total free quantity */
+  printedLoadFreeQty?: number | null;
 }
 
 /**
@@ -33,6 +41,10 @@ export function validateInvoiceTable(input: InvoiceTableCheckInput): PicklistVal
     printedTotals,
     footerTotalValue = null,
     expectedInvoiceCount = null,
+    parsedPhysicalQty = null,
+    printedLoadTotalQty = null,
+    parsedFreeQty = null,
+    printedLoadFreeQty = null,
   } = input;
   const rowCount = rowNets.length;
   const parsedTotal = round2(rowNets.reduce((a, b) => a + b, 0));
@@ -98,6 +110,27 @@ export function validateInvoiceTable(input: InvoiceTableCheckInput): PicklistVal
     }
   }
 
+  let physicalQtyMatchesPrintedTotal: boolean | null = null;
+  if (printedLoadTotalQty !== null && parsedPhysicalQty !== null) {
+    physicalQtyMatchesPrintedTotal = Math.abs(parsedPhysicalQty - printedLoadTotalQty) <= 0.001;
+    if (!physicalQtyMatchesPrintedTotal) {
+      const diff = parsedPhysicalQty - printedLoadTotalQty;
+      issues.push(
+        `Physical quantity mismatch: parsed ${parsedPhysicalQty} units, but SAP Picking List Total says ${printedLoadTotalQty} units (difference ${diff > 0 ? '+' : ''}${diff}). A product page or row may be missing.`
+      );
+    }
+  } else if (parsedPhysicalQty !== null && parsedPhysicalQty > 0 && printedLoadTotalQty === null) {
+    issues.push(
+      `The printed picking-list physical Total row was not found, so parsed physical quantity (${parsedPhysicalQty} units) could not be verified against SAP.`
+    );
+  }
+  if (printedLoadFreeQty !== null && parsedFreeQty !== null && Math.abs(parsedFreeQty - printedLoadFreeQty) > 0.001) {
+    physicalQtyMatchesPrintedTotal = false;
+    issues.push(
+      `Free quantity mismatch: parsed ${parsedFreeQty} free units, but SAP Picking List Total says ${printedLoadFreeQty} free units.`
+    );
+  }
+
   let status: PicklistValidation['status'];
   if (
     rowCount === 0 ||
@@ -105,10 +138,15 @@ export function validateInvoiceTable(input: InvoiceTableCheckInput): PicklistVal
     parsedMatchesFooterTotal === false ||
     tableMatchesFooterTotal === false ||
     invoiceCountMatchesFooter === false ||
+    physicalQtyMatchesPrintedTotal === false ||
     !rowsOk
   ) {
     status = 'mismatch';
-  } else if (parsedMatchesTableTotal === null || (footerTotalValue !== null && parsedMatchesFooterTotal === null)) {
+  } else if (
+    parsedMatchesTableTotal === null ||
+    (footerTotalValue !== null && parsedMatchesFooterTotal === null) ||
+    (parsedPhysicalQty !== null && parsedPhysicalQty > 0 && physicalQtyMatchesPrintedTotal === null)
+  ) {
     status = 'unverified';
   } else {
     status = 'verified';
@@ -129,6 +167,7 @@ export function validateInvoiceTable(input: InvoiceTableCheckInput): PicklistVal
       invoiceCountMatchesFooter,
       parsedMatchesBillsTotal: null,
       billsCountMatchesPicklist: null,
+      physicalQtyMatchesPrintedTotal,
     },
     issues,
   };

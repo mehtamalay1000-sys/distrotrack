@@ -12,7 +12,7 @@ import { parsePicklist } from '../parsers/picklistParser';
 import { parseBills } from '../parsers/billsParser';
 import { matchInvoices, matchPicklistProducts } from '../parsers/matcher';
 import { confirmImportToDatabase } from '../services/importService';
-import { addUnmappedSapProduct } from '@/features/products/services/productService';
+import { addUnmappedSapProduct, updateProduct } from '@/features/products/services/productService';
 import {
   parseHistoricalSalesWorkbook,
   type ParsedHistoricalSalesResult,
@@ -70,8 +70,12 @@ export function ImportPage() {
 
   const unresolvedSkuCount =
     (productMatchResult?.unmappedCount ?? 0) + (productMatchResult?.historicalMatchesCount ?? 0);
+  const physicalQtyMismatch =
+    (parsedPicklist?.totalPhysicalQty ?? 0) > 0 &&
+    parsedPicklist?.validation?.checks?.physicalQtyMatchesPrintedTotal !== true;
   const validationBlocked =
     unresolvedSkuCount > 0 ||
+    physicalQtyMismatch ||
     ((parsedPicklist?.validation?.status === 'mismatch' ||
       parsedPicklist?.validation?.status === 'unverified') &&
       ackedPicklist !== parsedPicklist?.picklistNumber);
@@ -257,10 +261,31 @@ export function ImportPage() {
     setAddingSku(skuResult.sku);
     try {
       const hist = skuResult.historicalSalesProduct;
+      const targetName = hist?.product_name || skuResult.productName || skuResult.sku;
+      const targetCat = hist?.category || skuResult.category || 'General';
+      const existingPlaceholderId = skuResult.productMasterEntry?.id;
+
+      // Preserve existing UUID if updating a placeholder 'UNMAPPED SKU' record
+      if (existingPlaceholderId && !existingPlaceholderId.startsWith('master-')) {
+        await updateProduct(existingPlaceholderId, {
+          name: targetName,
+          category: targetCat,
+          brand: 'Colgate',
+          ...(skuResult.picklistMrp ? { mrp: skuResult.picklistMrp } : {}),
+        });
+        toast.success(`SKU ${skuResult.sku} metadata updated (UUID preserved)!`);
+        qc.invalidateQueries({ queryKey: ['products'] });
+        if (parsedPicklist) {
+          const revalidated = await matchPicklistProducts(parsedPicklist, parsedBills || undefined);
+          setProductMatchResult(revalidated);
+        }
+        return;
+      }
+
       const res = await addUnmappedSapProduct({
         sku: skuResult.sku,
-        name: hist?.product_name || skuResult.productName || skuResult.sku,
-        category: hist?.category || skuResult.category || 'General',
+        name: targetName,
+        category: targetCat,
         subCategory: hist?.subcategory || null,
         brand: 'Colgate',
         uom: hist?.uom || 'EA',
@@ -525,6 +550,13 @@ export function ImportPage() {
                       {productMatchResult.totalPicklistItems} product lines → {productMatchResult.totalUniqueSkus} unique SKUs
                     </div>
                   )}
+                  <div className="mt-1.5 pt-1.5 border-t border-surface-200 dark:border-surface-700 text-[11px] text-surface-600 dark:text-surface-300 flex flex-wrap gap-x-2 gap-y-0.5">
+                    <span>SKUs: <strong>{parsedPicklist.uniqueSkuCount ?? productMatchResult.totalUniqueSkus}</strong></span>
+                    <span>• Paid: <strong>{parsedPicklist.totalCommercialQty ?? 0}</strong></span>
+                    <span>• Free: <strong>{parsedPicklist.totalFreeQty ?? 0}</strong></span>
+                    <span>• Physical: <strong>{parsedPicklist.totalPhysicalQty ?? 0}</strong></span>
+                    <span>• SAP Expected: <strong>{parsedPicklist.printedLoadTotalQty ?? '—'}</strong></span>
+                  </div>
                 </>
               )}
             </Card>
@@ -1037,7 +1069,8 @@ function PicklistCheckBanner({
         </ul>
       )}
 
-      {(v?.status === 'mismatch' || v?.status === 'unverified') && (
+      {(v?.status === 'mismatch' || v?.status === 'unverified') &&
+        v?.checks?.physicalQtyMatchesPrintedTotal === true && (
         <label className="mt-3 flex cursor-pointer items-center gap-2 pl-0 font-medium">
           <input type="checkbox" checked={acked} onChange={(e) => onAck(e.target.checked)} className="h-4 w-4" />
           {v.status === 'unverified'

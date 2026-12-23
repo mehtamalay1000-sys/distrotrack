@@ -286,11 +286,11 @@ export function isValidSKU(sku: string): boolean {
 
   // Explicitly accept known SAP material code patterns:
   // - Pure numeric: 1600908, 61002494, 1608101, 1608102
-  // - INxxxxxA format: IN00991A, IN00749A
-  if (/^\d{6,10}$/.test(trimmed)) return true;
+  // - Alphanumeric SAP material codes (must contain at least 1 digit): e.g. IN00991A, IN00749A, MAT12345
+  if (/^\d{5,12}$/.test(trimmed)) return true;
   if (/^IN\d{4,6}[A-Z]$/i.test(trimmed)) return true;
 
-  // Reject known non-SKU patterns
+  // Reject known non-SKU patterns BEFORE general alphanumeric fallback
   // Customer codes: C000xxxxxx, S000xxxxxx
   if (/^[CS]0{2,}\d+$/i.test(trimmed)) return false;
 
@@ -301,6 +301,9 @@ export function isValidSKU(sku: string): boolean {
   if (/^ZTIN$/i.test(trimmed)) return false;
   if (/^ZOR[A-Z]$/i.test(trimmed)) return false;
   if (/^GSTIN$/i.test(trimmed)) return false;
+
+  // General alphanumeric SAP material code (5-15 chars, contains at least one digit)
+  if (/^[A-Z0-9][A-Z0-9-]{4,14}$/i.test(trimmed) && /\d/.test(trimmed)) return true;
 
   // Fallback: If not matching canonical SAP material number patterns or Product Master, reject
   return false;
@@ -379,11 +382,12 @@ export function validateProductRow(row: {
  * These are matched case-insensitively against PDF lines.
  */
 export const PRODUCT_TABLE_HEADERS: RegExp[] = [
-  // Picklist-style headers
+  // Picklist-style headers (including multi-line split headers where "Sr. No" sits above)
   /Sr\.?\s*No\.?\s+.*Material/i,
   /Sr\.?\s*No\.?\s+.*(?:SKU|Item|Product)/i,
   /Sr\.?\s*No\.?\s+.*Description/i,
   /S\.?\s*No\.?\s+.*Material/i,
+  /(?:Product\s+)?Code\s+Product\s+Description\s+MRP/i,
 
   // Invoice-style headers
   /Sr\.?\s*No\.?\s+.*(?:Description|Product).*(?:MRP|Rate|Price)/i,
