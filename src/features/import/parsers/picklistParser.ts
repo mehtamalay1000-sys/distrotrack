@@ -2,10 +2,143 @@ import {
   extractPDFText, normalizeText, parseNumber, normalizeCode,
   isProductTableHeader, isTableEndMarker, validateProductRow,
   isNonProductLabel, isValidSKU, rebuildTableRows,
+  type PDFTextItem,
 } from './helpers';
 import { getOfficialProductName } from '@/features/products/data/productMaster';
 import { validateInvoiceTable } from './picklistValidation';
 import type { ParsedPicklist, ParsedPicklistParty, ParsedPicklistItem, ParsedPicklistLoadItem, PicklistValidation } from './types';
+
+export interface ProductTableColumnAnchor {
+  key: 'cs' | 'dz' | 'ea' | 'salesFree' | 'salesTotal' | 'retCs' | 'retDz' | 'retEa' | 'retFree' | 'netTotal';
+  x: number;
+}
+
+/**
+ * Detects SAP Picking List product-table column X coordinates from PDF header items.
+ * Distinguishes Sales Qty columns (CS, DZ, EA/IP, Free EA/IP, Total EA/IP) from
+ * Returns/Cancellation Qty columns and the rightmost Net Total EA/IP column.
+ */
+export function detectProductTableColumns(items: PDFTextItem[]): ProductTableColumnAnchor[] | null {
+  if (!items || items.length === 0) return null;
+
+  const mrpItem = items.find((it) => /^MRP$/i.test(it.text.trim()));
+  if (!mrpItem) return null;
+
+  const hdrTopY = mrpItem.y;
+  const hdrItems = items
+    .filter((it) => it.y >= hdrTopY - 26 && it.y <= hdrTopY + 8 && it.x > mrpItem.x + 10)
+    .sort((a, b) => a.x - b.x);
+
+  if (hdrItems.length === 0) return null;
+
+  const returnsHdr = hdrItems.find((it) => /returns|cancellation/i.test(it.text));
+  const netTotalTop = hdrItems.find(
+    (it) => Math.abs(it.y - hdrTopY) <= 6 && /^total\s*ea/i.test(it.text.trim())
+  );
+
+  // Sub-header row sits below MRP row
+  const subItems = hdrItems.filter((it) => it.y < hdrTopY - 6);
+  const returnsStartX = returnsHdr ? returnsHdr.x - 12 : Number.POSITIVE_INFINITY;
+
+  const anchors: ProductTableColumnAnchor[] = [];
+  const salesSub = subItems.filter((it) => it.x < returnsStartX);
+  const retSub = subItems.filter((it) => it.x >= returnsStartX && (!netTotalTop || it.x < netTotalTop.x - 12));
+
+  for (const it of salesSub) {
+    const t = it.text.trim();
+    if (/^cs$/i.test(t)) anchors.push({ key: 'cs', x: it.x });
+    else if (/^dz$/i.test(t)) anchors.push({ key: 'dz', x: it.x });
+    else if (/^ea\/ip$/i.test(t)) anchors.push({ key: 'ea', x: it.x });
+    else if (/^free/i.test(t)) anchors.push({ key: 'salesFree', x: it.x + (t.length <= 8 ? 4 : 0) });
+    else if (/^total/i.test(t)) anchors.push({ key: 'salesTotal', x: it.x + 6 });
+  }
+
+  for (const it of retSub) {
+    const t = it.text.trim();
+    if (/^cs$/i.test(t)) anchors.push({ key: 'retCs', x: it.x });
+    else if (/^dz$/i.test(t)) anchors.push({ key: 'retDz', x: it.x });
+    else if (/^ea\/ip$/i.test(t)) anchors.push({ key: 'retEa', x: it.x });
+    else if (/^free/i.test(t)) anchors.push({ key: 'retFree', x: it.x });
+  }
+
+  if (netTotalTop) {
+    anchors.push({ key: 'netTotal', x: netTotalTop.x + 4 });
+  } else {
+    const rightmostTotal = [...subItems].reverse().find((it) => /^total/i.test(it.text.trim()));
+    if (rightmostTotal && !anchors.some((a) => a.x === rightmostTotal.x + 6)) {
+      anchors.push({ key: 'netTotal', x: rightmostTotal.x + 4 });
+    }
+  }
+
+  return anchors.some((a) => a.key === 'salesFree' || a.key === 'salesTotal' || a.key === 'netTotal')
+    ? anchors.sort((a, b) => a.x - b.x)
+    : null;
+}
+
+/**
+ * Parses the SAP Picking List product-table "Total:" footer using PDF column coordinates
+ * so blank CS, DZ, EA/IP, Free, or Returns columns never shift values into wrong columns.
+ */
+export function parseProductTableFooterTotals(
+  items: PDFTextItem[] | undefined,
+  columns: ProductTableColumnAnchor[] | null,
+  fallbackLine: string
+): { freeQty: number | null; totalQty: number | null } {
+  if (items && items.length > 0 && columns && columns.length > 0) {
+    const totalLabels = items.filter((it) => /^total\s*:?$/i.test(it.text.trim()));
+    // Pick the product-table Total: label (not an invoice-table "0 Total:" row)
+    const totalLabel = totalLabels.find((lbl) => {
+      const sameRow = items.filter((it) => Math.abs(it.y - lbl.y) <= 4);
+      const hasZeroPrefix = sameRow.some((it) => it.x < lbl.x && it.text.trim() === '0');
+      const hasDecimalCurrency = sameRow.some((it) => it.x > lbl.x && /\d+\.\d{2}/.test(it.text));
+      return !hasZeroPrefix && !hasDecimalCurrency;
+    });
+
+    if (totalLabel) {
+      const rowInts = items
+        .filter(
+          (it) =>
+            Math.abs(it.y - totalLabel.y) <= 4 &&
+            it.x > totalLabel.x &&
+            /^\d+$/.test(it.text.trim())
+        )
+        .sort((a, b) => a.x - b.x);
+
+      const mapped = new Map<ProductTableColumnAnchor['key'], number>();
+      for (const tok of rowInts) {
+        let bestCol: ProductTableColumnAnchor | null = null;
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (const col of columns) {
+          const dist = Math.abs(tok.x - col.x);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestCol = col;
+          }
+        }
+        if (bestCol && bestDist <= 22) {
+          mapped.set(bestCol.key, parseInt(tok.text.trim(), 10));
+        }
+      }
+
+      const hasSalesFreeCol = columns.some((c) => c.key === 'salesFree');
+      const freeQty = hasSalesFreeCol ? (mapped.get('salesFree') ?? 0) : null;
+      const totalQty = mapped.get('netTotal') ?? mapped.get('salesTotal') ?? null;
+      if (totalQty !== null || freeQty !== null) {
+        return { freeQty, totalQty };
+      }
+    }
+  }
+
+  // Legacy text-only fallback only when PDF coordinate items are unavailable
+  const totNums = fallbackLine.replace(/^total\s*:/i, '').trim().match(/\d+/g)?.map((n) => parseInt(n, 10)) || [];
+  if (totNums.length >= 6) {
+    return { freeQty: totNums[3], totalQty: totNums[totNums.length - 1] };
+  }
+  if (totNums.length > 0) {
+    return { freeQty: null, totalQty: totNums[totNums.length - 1] };
+  }
+  return { freeQty: null, totalQty: null };
+}
 
 /**
  * Parses Colgate SAP Picklist PDF across all pages.
@@ -306,11 +439,16 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
   console.log('[PICKLIST PARSER] === STARTING PRODUCT TABLE EXTRACTION ===');
 
   let inInvoiceSection = false;
+  let lastProductColumns: ProductTableColumnAnchor[] | null = null;
 
   for (const page of pages) {
     if (inInvoiceSection) break;
     let inProductTable = false;
     let tableHeaderFound = false;
+    const pageProductColumns = detectProductTableColumns(page.items || []);
+    if (pageProductColumns) {
+      lastProductColumns = pageProductColumns;
+    }
 
     console.log(`[PICKLIST PARSER] --- Scanning Page ${page.pageNumber} (${page.lines.length} lines) ---`);
 
@@ -350,15 +488,19 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
         if (!inProductTable) continue;
       }
 
-      // Check for Page 1 product load table "Total:" footer row BEFORE checking table end marker
-      // Format: "Total: 1 44 157 60 1033 1033" (CS, DZ, EA/IP, Free EA/IP, Total EA/IP, Ret/Net Total EA/IP)
+      // Check for product load table "Total:" footer row BEFORE checking table end marker.
+      // Uses PDF column X-coordinates so blank CS/DZ/EA/IP/Free/Returns columns never shift totals.
       if (/^total\s*:/i.test(line)) {
-        const totNums = line.replace(/^total\s*:/i, '').trim().match(/\d+/g)?.map((n) => parseInt(n, 10)) || [];
-        if (totNums.length >= 5) {
-          printedLoadFreeQty = totNums[3];
-          printedLoadTotalQty = totNums[totNums.length - 1];
-        } else if (totNums.length > 0) {
-          printedLoadTotalQty = totNums[totNums.length - 1];
+        const footerTotals = parseProductTableFooterTotals(
+          page.items,
+          pageProductColumns || lastProductColumns,
+          line
+        );
+        if (footerTotals.freeQty !== null) {
+          printedLoadFreeQty = footerTotals.freeQty;
+        }
+        if (footerTotals.totalQty !== null) {
+          printedLoadTotalQty = footerTotals.totalQty;
         }
         inProductTable = false;
         continue;
