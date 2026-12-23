@@ -11,7 +11,7 @@ import { PageHeader, Button, Select, StatusBadge, Card } from '@/shared/ui';
 import { parsePicklist } from '../parsers/picklistParser';
 import { parseBills } from '../parsers/billsParser';
 import { matchInvoices, matchPicklistProducts } from '../parsers/matcher';
-import { confirmImportToDatabase } from '../services/importService';
+import { confirmImportToDatabase, validateSapPartiesForImport, type SapPartyValidationItem } from '../services/importService';
 import { addUnmappedSapProduct, updateProduct } from '@/features/products/services/productService';
 import {
   parseHistoricalSalesWorkbook,
@@ -60,6 +60,7 @@ export function ImportPage() {
   const [skuSearch, setSkuSearch] = useState('');
   const [skuStatusFilter, setSkuStatusFilter] = useState<'all' | SkuMatchStatus>('all');
   const [addingSku, setAddingSku] = useState<string | null>(null);
+  const [partyConflicts, setPartyConflicts] = useState<SapPartyValidationItem[]>([]);
 
   // Historical sales file upload & discovery modal state
   const [uploadingSales, setUploadingSales] = useState(false);
@@ -75,10 +76,12 @@ export function ImportPage() {
     parsedPicklist?.validation?.checks?.physicalQtyMatchesPrintedTotal !== true;
   const invoiceSkuMismatch =
     parsedPicklist?.validation?.checks?.invoiceSkusReconciled === false;
+  const hasPartyConflicts = partyConflicts.length > 0;
   const validationBlocked =
     unresolvedSkuCount > 0 ||
     physicalQtyMismatch ||
     invoiceSkuMismatch ||
+    hasPartyConflicts ||
     ((parsedPicklist?.validation?.status === 'mismatch' ||
       parsedPicklist?.validation?.status === 'unverified') &&
       ackedPicklist !== parsedPicklist?.picklistNumber);
@@ -115,6 +118,7 @@ export function ImportPage() {
     setParsedBills(null);
     setMatchResult(null);
     setProductMatchResult(null);
+    setPartyConflicts([]);
 
     try {
       toast.info('Parsing SAP Picklist PDF…');
@@ -137,6 +141,10 @@ export function ImportPage() {
       // SKU-level product matching hierarchy
       const prodMatched = await matchPicklistProducts(picklistData, billsData);
       setProductMatchResult(prodMatched);
+
+      // Pre-import database customer identity check
+      const partyChecks = await validateSapPartiesForImport(picklistData.parties || []);
+      setPartyConflicts(partyChecks.filter((c) => c.status === 'conflict' || c.status === 'ambiguous'));
 
       toast.success('Parsing and reconciliation complete!');
     } catch (err: unknown) {
@@ -488,6 +496,20 @@ export function ImportPage() {
             acked={ackedPicklist === parsedPicklist.picklistNumber}
             onAck={(v) => setAckedPicklist(v ? parsedPicklist.picklistNumber : null)}
           />
+
+          {partyConflicts.length > 0 && (
+            <div className="rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-800 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300">
+              <div className="flex items-start gap-2 font-semibold">
+                <AlertTriangle className="h-5 w-5 shrink-0" />
+                <span>{partyConflicts.length} Database Customer Identity Conflict(s) Detected</span>
+              </div>
+              <ul className="mt-2 list-disc space-y-1 pl-7 text-xs">
+                {partyConflicts.map((c, idx) => (
+                  <li key={`${c.party_code}-${idx}`}>{c.reason || `${c.party_code}: ${c.party_name} vs ${c.db_name}`}</li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {/* Overview Cards: SKU matching and Party matching strictly separated */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
@@ -970,7 +992,9 @@ export function ImportPage() {
           {/* Final Commit Button */}
           {(() => {
             const exactBlockReason =
-              unresolvedSkuCount > 0
+              hasPartyConflicts
+                ? `Blocked: ${partyConflicts.length} customer identity conflict(s): ${partyConflicts[0]?.reason || partyConflicts[0]?.party_code}`
+                : unresolvedSkuCount > 0
                 ? `Blocked: ${unresolvedSkuCount} Unmapped / Historical SKU(s) must be resolved in the Product / SKU Matching tab.`
                 : physicalQtyMismatch
                   ? parsedPicklist?.validation?.checks?.physicalQtyMatchesPrintedTotal === false

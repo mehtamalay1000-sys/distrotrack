@@ -8,6 +8,51 @@ import { validateProductRow } from '../parsers/helpers';
 import type { Picklist, Product } from '@/lib/database.types';
 import { addNotification } from '@/features/notifications/services/notificationService';
 
+export interface SapPartyValidationItem {
+  party_code: string;
+  party_name: string;
+  status: 'matched' | 'new_party' | 'conflict' | 'ambiguous';
+  resolved_party_id?: string;
+  db_code?: string;
+  db_name?: string;
+  reason?: string;
+}
+
+export async function validateSapPartiesForImport(
+  parties: Array<{ partyCode: string; partyName: string }>
+): Promise<SapPartyValidationItem[]> {
+  if (isMockMode() || parties.length === 0) return [];
+  const payload = parties.map((p) => ({
+    party_code: p.partyCode,
+    party_name: p.partyName,
+  }));
+  const { data, error } = await supabase.rpc('validate_sap_parties_for_import', {
+    p_parties: payload,
+  });
+  if (error) {
+    console.error('[importService] validate_sap_parties_for_import failed:', error.message);
+    return [
+      {
+        party_code: 'VALIDATION_ERROR',
+        party_name: '',
+        status: 'conflict',
+        reason: `Customer identity validation failed (${error.message}). Import is blocked until verification succeeds.`,
+      },
+    ];
+  }
+  if (!Array.isArray(data)) {
+    return [
+      {
+        party_code: 'VALIDATION_ERROR',
+        party_name: '',
+        status: 'conflict',
+        reason: 'Customer identity validation returned an unexpected response. Import is blocked.',
+      },
+    ];
+  }
+  return data as SapPartyValidationItem[];
+}
+
 interface SkuCandidate {
   sku: string;
   name: string;
