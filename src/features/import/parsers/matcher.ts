@@ -273,12 +273,14 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
       billsTotal,
       billsCount,
       checks: {
+        ...picklist.validation.checks,
         parsedMatchesTableTotal: picklist.validation.checks?.parsedMatchesTableTotal ?? null,
         parsedMatchesFooterTotal: picklist.validation.checks?.parsedMatchesFooterTotal ?? null,
         tableMatchesFooterTotal: picklist.validation.checks?.tableMatchesFooterTotal ?? null,
         invoiceCountMatchesFooter: picklist.validation.checks?.invoiceCountMatchesFooter ?? null,
         parsedMatchesBillsTotal: billsTotalMatches,
         billsCountMatchesPicklist: billsCountMatches,
+        physicalQtyMatchesPrintedTotal: picklist.validation.checks?.physicalQtyMatchesPrintedTotal ?? null,
       },
       issues: [
         ...picklist.validation.issues,
