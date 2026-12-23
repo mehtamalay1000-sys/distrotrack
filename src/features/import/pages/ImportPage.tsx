@@ -73,9 +73,12 @@ export function ImportPage() {
   const physicalQtyMismatch =
     (parsedPicklist?.totalPhysicalQty ?? 0) > 0 &&
     parsedPicklist?.validation?.checks?.physicalQtyMatchesPrintedTotal !== true;
+  const invoiceSkuMismatch =
+    parsedPicklist?.validation?.checks?.invoiceSkusReconciled === false;
   const validationBlocked =
     unresolvedSkuCount > 0 ||
     physicalQtyMismatch ||
+    invoiceSkuMismatch ||
     ((parsedPicklist?.validation?.status === 'mismatch' ||
       parsedPicklist?.validation?.status === 'unverified') &&
       ackedPicklist !== parsedPicklist?.picklistNumber);
@@ -1104,7 +1107,8 @@ function PicklistCheckBanner({
       )}
 
       {(v?.status === 'mismatch' || v?.status === 'unverified') &&
-        v?.checks?.physicalQtyMatchesPrintedTotal === true && (
+        v?.checks?.physicalQtyMatchesPrintedTotal === true &&
+        v?.checks?.invoiceSkusReconciled !== false && (
         <label className="mt-3 flex cursor-pointer items-center gap-2 pl-0 font-medium">
           <input type="checkbox" checked={acked} onChange={(e) => onAck(e.target.checked)} className="h-4 w-4" />
           {v.status === 'unverified'

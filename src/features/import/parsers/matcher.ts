@@ -15,6 +15,7 @@ export { matchPicklistProducts } from './skuMatcher';
 export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult): MatchResult {
   const pairs: MatchPair[] = [];
   const warnings: string[] = [];
+  const skuReconciliationIssues: string[] = [];
 
   const invoiceMapByPartyCode = new Map<string, typeof bills.invoices>();
   const invoiceMapByInvoiceNo = new Map<string, typeof bills.invoices[0]>();
@@ -120,30 +121,113 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
         matchedInvoice.partyCode = party.partyCode;
       }
 
-      // Build picklist name -> explicit SKU index so ambiguous name-only SAP invoice SKUs
-      // (e.g. two SAP SKUs sharing "Cibaca 123 9+3") align to the explicit SKU on this picklist.
-      const picklistNameToSku = new Map<string, string>();
-      for (const plItem of picklist.items || []) {
-        const nk = normalizeName(plItem.productName);
-        if (nk && plItem.sku && !picklistNameToSku.has(nk)) {
-          picklistNameToSku.set(nk, plItem.sku);
-        }
-      }
+      // Build picklist-authoritative SKU resolver so truncated invoice descriptions
+      // (e.g. "Colgate MaxFresh Ch" + MRP 84/160, "Colgate Visible White" + MRP 390,
+      // "Charcoal Clean 120+1" + MRP 420) always bind to the exact SAP Picklist SKU.
+      const picklistItems = picklist.items || [];
+      const picklistSkuSet = new Set(picklistItems.map((p) => p.sku));
+      const compactNorm = (s: string) => normalizeName(s).replace(/\s+/g, '');
 
-      // Populate party.items from matchedInvoice.items if party.items is empty
+      const resolveAgainstPicklist = (
+        invItem: typeof matchedInvoice.items[number],
+        invoiceNumber: string
+      ): ParsedPicklistItem | null => {
+        const candidates = [invItem.rawDescription, invItem.productName]
+          .filter((v): v is string => !!v && v.trim().length > 0);
+        if (candidates.length === 0 || picklistItems.length === 0) return null;
+
+        const invMrp = (invItem.rawMrp && invItem.rawMrp > 0) ? invItem.rawMrp : (invItem.mrp || 0);
+        const mrpMatches = (pl: ParsedPicklistItem) => {
+          if (invMrp <= 0 && (invItem.freeQuantity || 0) > 0) return (pl.freeQuantity || 0) > 0 || (pl.rate || 0) <= 25;
+          if ((pl.rate || 0) <= 0 || invMrp <= 0) return false;
+          return Math.abs(pl.rate - invMrp) <= 1.05;
+        };
+
+        // Pass 1: Exact normalized name + MRP (or exact name alone if unique)
+        for (const cand of candidates) {
+          const nk = normalizeName(cand);
+          if (!nk) continue;
+          const exactWithMrp = picklistItems.filter((pl) => normalizeName(pl.productName) === nk && mrpMatches(pl));
+          if (exactWithMrp.length === 1) return exactWithMrp[0];
+          const exactOnly = picklistItems.filter((pl) => normalizeName(pl.productName) === nk);
+          if (exactOnly.length === 1) return exactOnly[0];
+        }
+
+        // Pass 2: MRP match + truncated prefix / token-prefix match on rawDescription
+        for (const cand of candidates) {
+          const invCompact = compactNorm(cand);
+          const invTokens = normalizeName(cand).split(' ').filter(Boolean);
+          if (!invCompact || invTokens.length === 0) continue;
+
+          const scored: { item: ParsedPicklistItem; score: number }[] = [];
+          for (const pl of picklistItems) {
+            if (!mrpMatches(pl)) continue;
+            const plCompact = compactNorm(pl.productName);
+            const plTokens = normalizeName(pl.productName).split(' ').filter(Boolean);
+
+            // Prefix check on compacted string (handles 20-char SAP truncation like "colgatemaxfreshch" -> "colgatemaxfreshcharcoal65g")
+            if (invCompact.length >= 8 && plCompact.startsWith(invCompact)) {
+              scored.push({ item: pl, score: 1000 + invCompact.length });
+              continue;
+            }
+
+            // Token-wise match: all leading tokens match a token in plTokens, last token is a prefix of a token in plTokens
+            let matchedTokens = 0;
+            let allMatched = true;
+            for (let ti = 0; ti < invTokens.length; ti++) {
+              const tok = invTokens[ti];
+              const isLast = ti === invTokens.length - 1;
+              const hit = plTokens.some((pt) => pt === tok || (isLast && pt.startsWith(tok)) || (tok.length >= 3 && pt.startsWith(tok)));
+              if (hit) matchedTokens++;
+              else { allMatched = false; break; }
+            }
+            if (allMatched && matchedTokens >= 2) {
+              scored.push({ item: pl, score: 500 + matchedTokens * 20 + invCompact.length });
+            }
+          }
+
+          if (scored.length > 0) {
+            scored.sort((a, b) => b.score - a.score);
+            if (scored.length === 1 || scored[0].score > scored[1].score) {
+              return scored[0].item;
+            }
+            const tiedSkus = Array.from(new Set(scored.filter((s) => s.score === scored[0].score).map((s) => s.item.sku))).join(', ');
+            skuReconciliationIssues.push(
+              `Ambiguous SKU on invoice ${invoiceNumber}: "${cand}" (MRP ₹${invMrp}) tied between Picklist SKUs [${tiedSkus}].`
+            );
+            return null;
+          }
+        }
+        return null;
+      };
+
+      // Populate party.items from matchedInvoice.items
       if (matchedInvoice.items && matchedInvoice.items.length > 0) {
         for (const invItem of matchedInvoice.items) {
-          const invNameKey = normalizeName(invItem.productName);
-          const plSku = invNameKey ? picklistNameToSku.get(invNameKey) : undefined;
-          if (plSku && plSku !== invItem.sku) {
-            const plItemSample = (picklist.items || []).find((p) => p.sku === plSku);
-            if (plItemSample && normalizeName(plItemSample.productName) === invNameKey) {
-              invItem.sku = plSku;
+          const plMatch = resolveAgainstPicklist(invItem, matchedInvoice.invoiceNumber);
+          if (plMatch) {
+            invItem.sku = plMatch.sku;
+            invItem.productName = plMatch.productName;
+            if (plMatch.rate > 0 && invItem.mrp > 0) {
+              invItem.mrp = plMatch.rate;
             }
           }
         }
 
         const convertedItems: ParsedPicklistItem[] = matchedInvoice.items.map((invItem) => {
+          if (picklistSkuSet.has(invItem.sku)) {
+            return {
+              partyCode: party.partyCode,
+              partyName: party.partyName,
+              sku: invItem.sku,
+              productName: invItem.productName,
+              category: invItem.category,
+              quantity: invItem.quantity,
+              freeQuantity: invItem.freeQuantity,
+              rate: invItem.rate,
+              amount: invItem.amount,
+            };
+          }
           const resolved = resolveCanonicalProductIdentity(invItem.sku, invItem.productName, invItem.rate);
           return {
             partyCode: party.partyCode,
@@ -262,8 +346,40 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
 
   const isFullyMatched = missingBillsCount === 0 && unexpectedBillsCount === 0 && discrepanciesCount === 0;
 
-  // 5-way financial verification across Picklist & Bills PDFs
+  // 5-way financial verification + mandatory per-SKU reconciliation across Picklist & Bills PDFs
   if (picklist.validation && uniqueBills.length > 0) {
+    const picklistQtyBySku = new Map<string, number>();
+    for (const plItem of picklist.items || []) {
+      const s = (plItem.sku || '').trim().toUpperCase();
+      if (s) picklistQtyBySku.set(s, (picklistQtyBySku.get(s) || 0) + (Number(plItem.quantity) || 0));
+    }
+
+    if (picklistQtyBySku.size > 0) {
+      const billedQtyBySku = new Map<string, number>();
+      for (const inv of uniqueBills) {
+        for (const it of inv.items || []) {
+          const s = (it.sku || '').trim().toUpperCase();
+          if (!s) continue;
+          const q = (Number(it.quantity) || 0) + (Number(it.freeQuantity) || 0);
+          billedQtyBySku.set(s, (billedQtyBySku.get(s) || 0) + q);
+          if (!picklistQtyBySku.has(s)) {
+            skuReconciliationIssues.push(
+              `Unexpected invoice SKU "${s}" (${it.productName}, qty ${q}) on ${inv.invoiceNumber} is not present on Picklist ${picklist.picklistNumber}.`
+            );
+          }
+        }
+      }
+      for (const [s, billedQty] of billedQtyBySku.entries()) {
+        const loadedQty = picklistQtyBySku.get(s);
+        if (loadedQty !== undefined && billedQty > loadedQty + 0.001) {
+          skuReconciliationIssues.push(
+            `Excess invoiced quantity for SKU "${s}": invoices total ${billedQty} units vs Picklist loaded ${loadedQty} units.`
+          );
+        }
+      }
+    }
+
+    const invoiceSkusReconciled = skuReconciliationIssues.length === 0;
     const billsTotal = Math.round(uniqueBills.reduce((s, inv) => s + Number(inv.netAmount || 0), 0) * 100) / 100;
     const billsCount = uniqueBills.length;
     const billsTotalMatches = Math.abs(billsTotal - picklist.validation.parsedTotal) <= 1.0;
@@ -281,6 +397,7 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
         parsedMatchesBillsTotal: billsTotalMatches,
         billsCountMatchesPicklist: billsCountMatches,
         physicalQtyMatchesPrintedTotal: picklist.validation.checks?.physicalQtyMatchesPrintedTotal ?? null,
+        invoiceSkusReconciled,
       },
       issues: [
         ...picklist.validation.issues,
@@ -290,9 +407,10 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
         ...(!billsCountMatches
           ? [`SAP Bills PDF count (${billsCount}) differs from Picklist invoice count (${picklist.validation.rowCount}).`]
           : []),
+        ...skuReconciliationIssues,
       ],
       status:
-        !billsTotalMatches || !billsCountMatches
+        !billsTotalMatches || !billsCountMatches || !invoiceSkusReconciled
           ? 'mismatch'
           : picklist.validation.status,
     };
