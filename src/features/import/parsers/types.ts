@@ -33,6 +33,7 @@ export interface PicklistVerificationChecks {
   parsedMatchesBillsTotal: boolean | null;
   billsCountMatchesPicklist: boolean | null;
   physicalQtyMatchesPrintedTotal?: boolean | null;
+  invoiceSkusReconciled?: boolean | null;
 }
 
 /**
@@ -87,6 +88,8 @@ export interface ParsedPicklist {
 export interface ParsedInvoiceItem {
   sku: string;
   productName: string;
+  rawDescription?: string;
+  rawMrp?: number;
   category?: string;
   quantity: number;
   freeQuantity?: number;

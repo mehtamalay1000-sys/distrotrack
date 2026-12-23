@@ -219,7 +219,7 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
           if (headlessRowMatch && lineIdx + 1 < page.lines.length) {
             const nextDesc = normalizeText(page.lines[lineIdx + 1]);
             const nextIsRowOrHeader =
-              /^\d{1,3}\s+/.test(nextDesc) ||
+              (/^\d{1,3}\s+/.test(nextDesc) && /\d+\.\d{2}/.test(nextDesc)) ||
               /^0\s+HSN/i.test(nextDesc) ||
               isTableEndMarker(nextDesc) ||
               isNonProductLabel(nextDesc);
@@ -283,6 +283,8 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
                 const item: ParsedInvoiceItem = {
                   sku: finalSku,
                   productName: finalName,
+                  rawDescription: description,
+                  rawMrp: parsedMrp,
                   quantity: (paidQty === 0 && freeQty > 0) ? 0 : (paidQty > 0 ? paidQty : parseInt(numbers[numbers.length - 1], 10)),
                   freeQuantity: freeQty,
                   mrp: finalMrp,
@@ -357,6 +359,8 @@ export async function parseBills(file: File): Promise<ParsedBillsResult> {
                   const item: ParsedInvoiceItem = {
                     sku: finalSku,
                     productName: finalName,
+                    rawDescription: description,
+                    rawMrp: 0,
                     quantity: paidQty,
                     freeQuantity: freeQty > 0 ? freeQty : (paidQty === 0 ? 1 : 0),
                     mrp: 0,
