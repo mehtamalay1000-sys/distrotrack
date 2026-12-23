@@ -271,7 +271,7 @@ export async function confirmImportToDatabase(
     const stopsPayload: Array<Record<string, unknown>> = [];
 
     for (const pair of matchResult.pairs) {
-      if (!pair.partyCode) continue;
+      if (!pair.partyCode || pair.status === 'cancelled') continue;
       if (pair.invoice?.invoiceNumber) {
         const normNo = pair.invoice.invoiceNumber.trim().toUpperCase();
         if (processedBatchInvoiceNumbers.has(normNo)) continue;
@@ -400,9 +400,21 @@ export async function confirmImportToDatabase(
         route_name: picklist.routeName || 'SAP Imported Route',
         worker_id: assignedWorkerId || null,
         total_amount: picklist.totalAmount,
-        total_items: picklist.totalItems,
-        total_parties: partyCount,
-        notes: `Imported via SAP PDF. Matched ${matchResult.matchedCount} bills.`,
+        total_items: picklist.totalPhysicalQty || picklist.totalItems,
+        total_parties: picklist.activeInvoiceCount ?? partyCount,
+        notes: `Imported via SAP PDF. Matched ${matchResult.matchedCount} bills${matchResult.cancelledCount ? `, ${matchResult.cancelledCount} cancelled` : ''}.${
+          (picklist.cancelledInvoices && picklist.cancelledInvoices.length > 0)
+            ? ` | SAP_CANCELLATIONS=${JSON.stringify(picklist.cancelledInvoices.map((c) => ({
+                inv: c.invoiceNumber,
+                ref: c.cancellationRef,
+                party: c.partyCode,
+                orig: c.originalAmount,
+                adj: c.cancellationAmount,
+                res: c.netPayable,
+                type: c.cancellationType,
+              })))}`
+            : ''
+        }`,
         idempotency_key: idempotencyKey,
         load_items: loadItemsPayload,
         stops: stopsPayload,
@@ -532,9 +544,21 @@ export async function confirmImportToDatabase(
         worker_id: assignedWorkerId || null,
         status: 'confirmed',
         total_amount: picklist.totalAmount,
-        total_items: picklist.totalItems,
-        total_parties: partyCount,
-        notes: `Imported via SAP PDF. Matched ${matchResult.matchedCount} bills.`,
+        total_items: picklist.totalPhysicalQty || picklist.totalItems,
+        total_parties: picklist.activeInvoiceCount ?? partyCount,
+        notes: `Imported via SAP PDF. Matched ${matchResult.matchedCount} bills${matchResult.cancelledCount ? `, ${matchResult.cancelledCount} cancelled` : ''}.${
+          (picklist.cancelledInvoices && picklist.cancelledInvoices.length > 0)
+            ? ` | SAP_CANCELLATIONS=${JSON.stringify(picklist.cancelledInvoices.map((c) => ({
+                inv: c.invoiceNumber,
+                ref: c.cancellationRef,
+                party: c.partyCode,
+                orig: c.originalAmount,
+                adj: c.cancellationAmount,
+                res: c.netPayable,
+                type: c.cancellationType,
+              })))}`
+            : ''
+        }`,
         sap_raw_data: JSON.stringify({
           picklistNumber: picklist.picklistNumber,
           routeCode: picklist.routeCode,
@@ -592,9 +616,21 @@ export async function confirmImportToDatabase(
         worker_id: assignedWorkerId || null,
         status: 'confirmed',
         total_amount: picklist.totalAmount,
-        total_items: picklist.totalItems,
-        total_parties: partyCount,
-        notes: `Imported via SAP PDF. Matched ${matchResult.matchedCount} bills.`,
+        total_items: picklist.totalPhysicalQty || picklist.totalItems,
+        total_parties: picklist.activeInvoiceCount ?? partyCount,
+        notes: `Imported via SAP PDF. Matched ${matchResult.matchedCount} bills${matchResult.cancelledCount ? `, ${matchResult.cancelledCount} cancelled` : ''}.${
+          (picklist.cancelledInvoices && picklist.cancelledInvoices.length > 0)
+            ? ` | SAP_CANCELLATIONS=${JSON.stringify(picklist.cancelledInvoices.map((c) => ({
+                inv: c.invoiceNumber,
+                ref: c.cancellationRef,
+                party: c.partyCode,
+                orig: c.originalAmount,
+                adj: c.cancellationAmount,
+                res: c.netPayable,
+                type: c.cancellationType,
+              })))}`
+            : ''
+        }`,
       });
     } else {
       throw err;

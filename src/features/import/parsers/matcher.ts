@@ -73,6 +73,44 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
     const codeKey = normalizeCode(party.partyCode);
     const nameKey = normalizeName(party.partyName);
 
+    // Handle explicitly cancelled SAP invoices (full cancellation with SAP evidence)
+    if (party.isCancelled) {
+      const cancelInfo = picklist.cancelledInvoices?.find(
+        (c) => normalizeCode(c.partyCode) === codeKey &&
+          (!party.invoiceNumber || c.invoiceNumber === party.invoiceNumber.toUpperCase())
+      );
+      const unexpectedActiveBill = party.invoiceNumber
+        ? invoiceMapByInvoiceNo.get(party.invoiceNumber.trim().toUpperCase())
+        : undefined;
+
+      if (unexpectedActiveBill) {
+        matchedInvoiceNumbers.add(unexpectedActiveBill.invoiceNumber.trim().toUpperCase());
+        pairs.push({
+          partyCode: party.partyCode,
+          partyName: party.partyName,
+          picklistParty: party,
+          invoice: unexpectedActiveBill,
+          status: 'discrepancy',
+          cancellationInfo: cancelInfo,
+          notes: [`Active SAP Bill ${unexpectedActiveBill.invoiceNumber} was uploaded, but Picklist marks it cancelled (${party.cancellationRef || 'NPS Cancel'}).`],
+        });
+      } else {
+        pairs.push({
+          partyCode: party.partyCode,
+          partyName: party.partyName,
+          picklistParty: party,
+          status: 'cancelled',
+          cancellationInfo: cancelInfo,
+          notes: [
+            `Cancelled in SAP (${party.invoiceNumber || ''}${party.cancellationRef ? ' / ' + party.cancellationRef : ''}): ` +
+            `Original ₹${(party.originalAmount ?? 0).toFixed(2)}, Adjustment ₹${(party.cancellationAmount ?? 0).toFixed(2)}, ` +
+            `Residual ₹${party.totalAmount.toFixed(2)}. Excluded from active deliveries.`,
+          ],
+        });
+      }
+      continue;
+    }
+
     // Primary match: partyCode (Ret. Code e.g. C000727249 / 727249)
     let matchedInvoice: typeof bills.invoices[0] | undefined;
     const partyInvoices = invoiceMapByPartyCode.get(codeKey);
@@ -340,6 +378,7 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
   }
 
   const matchedCount = pairs.filter((p) => p.status === 'matched').length;
+  const cancelledCount = pairs.filter((p) => p.status === 'cancelled').length;
   const missingBillsCount = pairs.filter((p) => p.status === 'missing_bill').length;
   const unexpectedBillsCount = pairs.filter((p) => p.status === 'unexpected_bill').length;
   const discrepanciesCount = pairs.filter((p) => p.status === 'discrepancy').length;
@@ -382,8 +421,10 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
     const invoiceSkusReconciled = skuReconciliationIssues.length === 0;
     const billsTotal = Math.round(uniqueBills.reduce((s, inv) => s + Number(inv.netAmount || 0), 0) * 100) / 100;
     const billsCount = uniqueBills.length;
-    const billsTotalMatches = Math.abs(billsTotal - picklist.validation.parsedTotal) <= 1.0;
-    const billsCountMatches = billsCount === picklist.validation.rowCount;
+    const expectedActiveTotal = Math.round((picklist.validation.parsedTotal - (picklist.cancelledResidualTotal || 0)) * 100) / 100;
+    const expectedActiveCount = Math.max(0, picklist.validation.rowCount - (picklist.cancelledInvoiceCount || 0));
+    const billsTotalMatches = Math.abs(billsTotal - expectedActiveTotal) <= 1.0;
+    const billsCountMatches = billsCount === expectedActiveCount;
     picklist.validation = {
       ...picklist.validation,
       billsTotal,
@@ -398,14 +439,17 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
         billsCountMatchesPicklist: billsCountMatches,
         physicalQtyMatchesPrintedTotal: picklist.validation.checks?.physicalQtyMatchesPrintedTotal ?? null,
         invoiceSkusReconciled,
+        cancelledCount,
+        cancelledResidualTotal: picklist.cancelledResidualTotal || 0,
+        activeTotal: expectedActiveTotal,
       },
       issues: [
         ...picklist.validation.issues,
         ...(!billsTotalMatches
-          ? [`SAP Bills PDF total (₹${billsTotal.toFixed(2)}) differs from Picklist parsed total (₹${picklist.validation.parsedTotal.toFixed(2)}).`]
+          ? [`SAP Bills PDF total (₹${billsTotal.toFixed(2)}) differs from Picklist active total (₹${expectedActiveTotal.toFixed(2)}).`]
           : []),
         ...(!billsCountMatches
-          ? [`SAP Bills PDF count (${billsCount}) differs from Picklist invoice count (${picklist.validation.rowCount}).`]
+          ? [`SAP Bills PDF count (${billsCount}) differs from Picklist active invoice count (${expectedActiveCount}).`]
           : []),
         ...skuReconciliationIssues,
       ],
@@ -426,6 +470,7 @@ export function matchInvoices(picklist: ParsedPicklist, bills: ParsedBillsResult
     picklistNumber: picklist.picklistNumber,
     pairs,
     matchedCount,
+    cancelledCount,
     missingBillsCount,
     unexpectedBillsCount,
     discrepanciesCount,

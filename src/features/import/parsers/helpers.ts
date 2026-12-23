@@ -482,13 +482,37 @@ export function rebuildTableRows(page: PDFPageText): string[] {
     else leftovers.push(it);
   }
 
+  const INVOICE_TOKEN_RE = /^[A-Z]\d{2}[A-Z0-9]{4,14}\/?$/i;
+  // Estimate the invoice-number column X boundary from un-wrapped rows so wrapped
+  // invoice/cancellation tokens (e.g. A37A513290/ + A37AC00049) stay in the invoice slot.
+  const invoiceXs: number[] = [];
+  for (const band of bands) {
+    const aY = band.anchor.y;
+    const onLine = band.members.filter(m => Math.abs(m.y - aY) <= 1.5).sort((a, b) => a.x - b.x);
+    const codeIdx = onLine.findIndex(m => m === band.anchor);
+    const firstNumIdx = onLine.findIndex((m, i) => i > codeIdx && NUMERIC_CELL_RE.test(m.text));
+    if (codeIdx >= 0 && firstNumIdx > codeIdx + 1) {
+      const candidate = onLine[firstNumIdx - 1];
+      if (INVOICE_TOKEN_RE.test(candidate.text.trim())) {
+        invoiceXs.push(candidate.x);
+      }
+    }
+  }
+  invoiceXs.sort((a, b) => a - b);
+  const invoiceColMinX = invoiceXs.length > 0 ? invoiceXs[Math.floor(invoiceXs.length / 2)] - 18 : Number.POSITIVE_INFINITY;
+
   const out: { y: number; text: string }[] = [];
 
   for (const band of bands) {
     const aY = band.anchor.y;
     const onLine = band.members.filter(m => Math.abs(m.y - aY) <= 1.5).sort((a, b) => a.x - b.x);
-    const fragmentLines = (above: boolean) => {
-      const frag = band.members.filter(m => above ? m.y > aY + 1.5 : m.y < aY - 1.5);
+    const isInvoiceFrag = (m: PDFTextItem) =>
+      m.x >= invoiceColMinX || INVOICE_TOKEN_RE.test(m.text.trim());
+
+    const fragmentLines = (above: boolean, forInvoice: boolean) => {
+      const frag = band.members.filter(
+        m => (above ? m.y > aY + 1.5 : m.y < aY - 1.5) && isInvoiceFrag(m) === forInvoice
+      );
       const byY = new Map<number, PDFTextItem[]>();
       for (const f of frag) {
         const key = Math.round(f.y);
@@ -499,29 +523,46 @@ export function rebuildTableRows(page: PDFPageText): string[] {
         .sort((a, b) => b[0] - a[0]) // top to bottom
         .map(([, fs]) => fs.sort((a, b) => a.x - b.x).map(f => f.text).join(' '));
     };
-    const aboveText = fragmentLines(true);
-    const belowText = fragmentLines(false);
+    const nameAbove = fragmentLines(true, false);
+    const nameBelow = fragmentLines(false, false);
+    const invAbove = fragmentLines(true, true);
+    const invBelow = fragmentLines(false, true);
 
     // Position of the customer code and of the invoice number (last non-numeric cell before the first amount)
     const codeIdx = onLine.findIndex(m => m === band.anchor);
     let firstNumIdx = onLine.findIndex((m, i) => i > codeIdx && NUMERIC_CELL_RE.test(m.text));
     if (firstNumIdx < 0) firstNumIdx = onLine.length;
-    const invoiceIdx = firstNumIdx - 1;
+
+    const hasWrappedInvoice = invAbove.length > 0 || invBelow.length > 0;
+    const lastBeforeNum = firstNumIdx - 1;
+    const lastIsInvoice =
+      lastBeforeNum > codeIdx &&
+      (INVOICE_TOKEN_RE.test(onLine[lastBeforeNum].text.trim()) ||
+        (!hasWrappedInvoice && onLine[lastBeforeNum].x >= invoiceColMinX));
+    const invoiceStartIdx = lastIsInvoice ? lastBeforeNum : firstNumIdx;
 
     let tokens: string[];
-    if (codeIdx < 0 || invoiceIdx <= codeIdx) {
-      // Cannot locate the invoice cell - fall back to plain left-to-right with fragments after the code
-      tokens = [
-        ...onLine.slice(0, codeIdx + 1).map(m => m.text), ...aboveText, ...belowText,
-        ...onLine.slice(codeIdx + 1).map(m => m.text),
-      ];
-    } else {
+    if (codeIdx < 0 || firstNumIdx <= codeIdx) {
+      // Cannot locate the numeric boundary - fall back to plain left-to-right with fragments after the code
       tokens = [
         ...onLine.slice(0, codeIdx + 1).map(m => m.text),
-        ...aboveText,
-        ...onLine.slice(codeIdx + 1, invoiceIdx).map(m => m.text), // name words that sit on the anchor line
-        ...belowText,
-        ...onLine.slice(invoiceIdx).map(m => m.text),
+        ...nameAbove,
+        ...nameBelow,
+        ...onLine.slice(codeIdx + 1).map(m => m.text),
+        ...invAbove,
+        ...invBelow,
+      ];
+    } else {
+      const onLineInvoice = lastIsInvoice ? [onLine[lastBeforeNum].text] : [];
+      tokens = [
+        ...onLine.slice(0, codeIdx + 1).map(m => m.text),
+        ...nameAbove,
+        ...onLine.slice(codeIdx + 1, invoiceStartIdx).map(m => m.text), // name words on anchor line
+        ...nameBelow,
+        ...invAbove,
+        ...onLineInvoice,
+        ...invBelow,
+        ...onLine.slice(firstNumIdx).map(m => m.text),
       ];
     }
     out.push({ y: aY, text: tokens.join(' ').replace(/\s+/g, ' ').trim() });

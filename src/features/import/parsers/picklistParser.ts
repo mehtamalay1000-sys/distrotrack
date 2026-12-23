@@ -6,7 +6,10 @@ import {
 } from './helpers';
 import { getOfficialProductName } from '@/features/products/data/productMaster';
 import { validateInvoiceTable } from './picklistValidation';
-import type { ParsedPicklist, ParsedPicklistParty, ParsedPicklistItem, ParsedPicklistLoadItem, PicklistValidation } from './types';
+import type {
+  ParsedPicklist, ParsedPicklistParty, ParsedPicklistItem,
+  ParsedPicklistLoadItem, ParsedCancelledInvoice, PicklistValidation,
+} from './types';
 
 export interface ProductTableColumnAnchor {
   key: 'cs' | 'dz' | 'ea' | 'salesFree' | 'salesTotal' | 'retCs' | 'retDz' | 'retEa' | 'retFree' | 'netTotal';
@@ -235,6 +238,7 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
     tableSchemeAmount: number | null;
     tableTaxAmount: number | null;
     tableNetAmountBeforeRoundOff: number | null;
+    cancelledInvoices: ParsedCancelledInvoice[];
     notes: string[];
   }
 
@@ -242,6 +246,7 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
     const partyMap = new Map<string, ParsedPicklistParty>();
     let inInvoiceTable = false;
     const notes: string[] = [];
+    const cancelledInvoices: ParsedCancelledInvoice[] = [];
 
     // Cross-check trackers (see picklistValidation.ts): every distinct invoice row, the highest Sr No,
     // and the "Total:" / "0 Total:" row(s) printed under the table.
@@ -309,32 +314,48 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
           }
 
           // Match invoice table row:
-          // Pattern 1: SrNo + ShipTo (S...) + CustomerCode (C...) + Party Name + InvoiceNo (A37...) + numeric values...
+          // Pattern 1: SrNo + ShipTo (S...) + CustomerCode (C...) + Party Name + InvoiceNo [/ CancelRef] + numeric values...
           // e.g. "1 S000022228 C000727249 RAJESH KIRANA A37A506290 1542.85 -24.20 0.00 75.94 1594.59 0.00 0.00 1595.00"
+          // or   "9 S000022228 C000727367 SANGAM KIRANA A37A513290/ A37AC00049 1347.95 -69.27 0.00 63.94 1343.00 0.00 -1342.62 0.38"
           let custCode = '';
           let custName = '';
           let invoiceNo = '';
+          let cancellationRef = '';
           let netPayable = 0;
+          let netBeforeCancel = 0;
+          let cancelVal = 0;
           let srNo = 0;
 
-          const invRowMatch = line.match(/^(\d{1,3})\s+([A-Z0-9]{6,14})\s+([A-Z0-9]{6,14})\s+(.+?)\s+([A-Z0-9]{6,15})\s+([\d\s.-]+)$/);
+          const invRowMatch = line.match(/^(\d{1,3})\s+([A-Z0-9]{6,14})\s+([A-Z0-9]{6,14})\s+(.+?)\s+([A-Z0-9]{6,15}(?:\s*\/\s*[A-Z0-9]{6,15})?)\s+([\d\s.-]+)$/);
           if (invRowMatch) {
             srNo = parseInt(invRowMatch[1], 10);
             custCode = normalizeCode(invRowMatch[3]);
             custName = invRowMatch[4].trim();
-            invoiceNo = invRowMatch[5];
+            const invParts = invRowMatch[5].split('/').map((s) => s.trim()).filter(Boolean);
+            invoiceNo = invParts[0] || '';
+            cancellationRef = invParts[1] || '';
             const numTokens = invRowMatch[6].trim().match(/-?[\d]+(?:\.[\d]+)?/g) || [];
             netPayable = numTokens.length > 0 ? parseNumber(numTokens[numTokens.length - 1]) : 0;
+            if (numTokens.length >= 8) {
+              netBeforeCancel = parseNumber(numTokens[4]);
+              cancelVal = parseNumber(numTokens[6]);
+            }
           } else {
-            // Pattern 2: SrNo + [Optional SalesRep S...] + CustomerCode (C...) + Party Name + InvoiceNo + numbers
-            const invRowMatch2 = line.match(/^(\d{1,3})\s+(?:[A-Z0-9]{6,14}\s+)?([C][A-Z0-9]{6,12})\s+(.+?)\s+([A-Z0-9]{6,15})\s+([\d\s.-]+)$/i);
+            // Pattern 2: SrNo + [Optional SalesRep S...] + CustomerCode (C...) + Party Name + InvoiceNo [/ CancelRef] + numbers
+            const invRowMatch2 = line.match(/^(\d{1,3})\s+(?:[A-Z0-9]{6,14}\s+)?([C][A-Z0-9]{6,12})\s+(.+?)\s+([A-Z0-9]{6,15}(?:\s*\/\s*[A-Z0-9]{6,15})?)\s+([\d\s.-]+)$/i);
             if (invRowMatch2) {
               srNo = parseInt(invRowMatch2[1], 10);
               custCode = normalizeCode(invRowMatch2[2]);
               custName = invRowMatch2[3].trim();
-              invoiceNo = invRowMatch2[4];
+              const invParts = invRowMatch2[4].split('/').map((s) => s.trim()).filter(Boolean);
+              invoiceNo = invParts[0] || '';
+              cancellationRef = invParts[1] || '';
               const numTokens = invRowMatch2[5].trim().match(/-?[\d]+(?:\.[\d]+)?/g) || [];
               netPayable = numTokens.length > 0 ? parseNumber(numTokens[numTokens.length - 1]) : 0;
+              if (numTokens.length >= 8) {
+                netBeforeCancel = parseNumber(numTokens[4]);
+                cancelVal = parseNumber(numTokens[6]);
+              }
             }
           }
 
@@ -354,6 +375,45 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
             if (invoiceNo) rowNetByInvoice.set(invoiceNo.toUpperCase(), netPayable);
             if (srNo > 0) lastSrNo = Math.max(lastSrNo ?? 0, srNo);
 
+            const hasCancellation = Boolean(cancellationRef) || cancelVal < -0.01;
+            const netMatchesCancelMath =
+              netBeforeCancel > 1.0 &&
+              cancelVal < -0.01 &&
+              Math.abs(netBeforeCancel + cancelVal - netPayable) <= 0.05;
+            const isBoundedRoundingResidual =
+              Math.abs(netPayable) <= 1.0 &&
+              netMatchesCancelMath;
+
+            let cancellationType: 'full' | 'partial' = 'partial';
+            let isAmbiguousCancellation = false;
+            if (hasCancellation) {
+              if (Boolean(cancellationRef) && isBoundedRoundingResidual) {
+                cancellationType = 'full';
+              } else if (Math.abs(netPayable) <= 1.0) {
+                isAmbiguousCancellation = true;
+                notes.push(
+                  `Ambiguous cancellation on ${invoiceNo || custCode}: residual ₹${netPayable.toFixed(2)} lacks complete SAP cancellation evidence (ref="${cancellationRef || 'none'}", net=${netBeforeCancel.toFixed(2)}, cancel=${cancelVal.toFixed(2)}).`
+                );
+              } else {
+                cancellationType = 'partial';
+              }
+            }
+
+            if (hasCancellation && invoiceNo && !isAmbiguousCancellation) {
+              if (!cancelledInvoices.some((c) => c.invoiceNumber.toUpperCase() === invoiceNo.toUpperCase())) {
+                cancelledInvoices.push({
+                  partyCode: custCode,
+                  partyName: custName,
+                  invoiceNumber: invoiceNo.toUpperCase(),
+                  cancellationRef: cancellationRef.toUpperCase(),
+                  originalAmount: netBeforeCancel || Math.round((netPayable - cancelVal) * 100) / 100,
+                  cancellationAmount: cancelVal,
+                  netPayable,
+                  cancellationType,
+                });
+              }
+            }
+
             if (!partyMap.has(custCode)) {
               partyFirstInvoice.set(custCode, invoiceNo.toUpperCase());
               partyMap.set(custCode, {
@@ -361,8 +421,13 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
                 partyName: custName,
                 items: [],
                 totalAmount: netPayable,
+                invoiceNumber: invoiceNo.toUpperCase(),
+                isCancelled: hasCancellation && !isAmbiguousCancellation && cancellationType === 'full',
+                cancellationRef: cancellationRef ? cancellationRef.toUpperCase() : undefined,
+                originalAmount: hasCancellation ? (netBeforeCancel || undefined) : undefined,
+                cancellationAmount: hasCancellation ? cancelVal : undefined,
               });
-              console.log(`[PICKLIST PARSER] Extracted Party: ${custCode} - "${custName}" (Invoice ${invoiceNo}, Net ₹${netPayable})`);
+              console.log(`[PICKLIST PARSER] Extracted Party: ${custCode} - "${custName}" (Invoice ${invoiceNo}${cancellationRef ? '/' + cancellationRef : ''}, Net ₹${netPayable})`);
             } else {
               const party = partyMap.get(custCode)!;
               if (invoiceNo && invoiceNo.toUpperCase() !== partyFirstInvoice.get(custCode)) {
@@ -389,6 +454,7 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
       tableSchemeAmount,
       tableTaxAmount,
       tableNetAmountBeforeRoundOff,
+      cancelledInvoices,
       notes,
     };
   };
@@ -750,8 +816,24 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
     printedLoadFreeQty,
   });
 
+  const ambiguousCancelIssues = invoiceTable.notes.filter((n) => n.startsWith('Ambiguous cancellation'));
+  if (ambiguousCancelIssues.length > 0) {
+    validation = {
+      ...validation,
+      status: 'mismatch',
+      issues: [...validation.issues, ...ambiguousCancelIssues],
+    };
+  }
+
   validation.issues.forEach(issue => warnings.push(`Invoice table check: ${issue}`));
   console.log(`[PICKLIST PARSER] Invoice table check: ${validation.status} (${validation.rowCount} rows, parsed \u20B9${validation.parsedTotal}, printed ${validation.printedTotal ?? 'n/a'}, qty ${totalPhysicalQty}/${printedLoadTotalQty ?? 'n/a'})`);
+
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const fullCancelled = invoiceTable.cancelledInvoices.filter((c) => c.cancellationType === 'full');
+  const cancelledOriginalTotal = round2(fullCancelled.reduce((s, c) => s + c.originalAmount, 0));
+  const cancelledAdjustmentTotal = round2(fullCancelled.reduce((s, c) => s + c.cancellationAmount, 0));
+  const cancelledResidualTotal = round2(fullCancelled.reduce((s, c) => s + c.netPayable, 0));
+  const activeTotal = round2(calculatedTotal - cancelledResidualTotal);
 
   return {
     picklistNumber,
@@ -766,17 +848,31 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
           ...it,
           quantity: Math.max(0, it.quantity - (it.freeQuantity || 0)),
         })),
-        totalAmount: calculatedTotal,
+        totalAmount: activeTotal,
       }
     ],
     items: allItems,
     loadItems,
-    totalAmount: calculatedTotal,
+    totalAmount: activeTotal,
     totalItems: allItems.length,
     pageCount,
     rawText: fullText,
     warnings,
-    validation,
+    validation: {
+      ...validation,
+      checks: {
+        ...validation.checks,
+        parsedMatchesTableTotal: validation.checks?.parsedMatchesTableTotal ?? null,
+        parsedMatchesFooterTotal: validation.checks?.parsedMatchesFooterTotal ?? null,
+        tableMatchesFooterTotal: validation.checks?.tableMatchesFooterTotal ?? null,
+        invoiceCountMatchesFooter: validation.checks?.invoiceCountMatchesFooter ?? null,
+        parsedMatchesBillsTotal: validation.checks?.parsedMatchesBillsTotal ?? null,
+        billsCountMatchesPicklist: validation.checks?.billsCountMatchesPicklist ?? null,
+        cancelledCount: fullCancelled.length,
+        cancelledResidualTotal,
+        activeTotal,
+      },
+    },
     footerTotalValue: totalValueFromHeader > 0 ? totalValueFromHeader : null,
     footerInvoiceCount,
     tableGrossAmount: invoiceTable.tableGrossAmount,
@@ -789,5 +885,12 @@ export async function parsePicklist(file: File): Promise<ParsedPicklist> {
     totalFreeQty,
     totalCommercialQty: Math.max(0, totalPhysicalQty - totalFreeQty),
     uniqueSkuCount: loadMap.size,
+    cancelledInvoices: invoiceTable.cancelledInvoices,
+    totalInvoiceReferences: validation.rowCount,
+    activeInvoiceCount: Math.max(0, validation.rowCount - fullCancelled.length),
+    cancelledInvoiceCount: fullCancelled.length,
+    cancelledOriginalTotal,
+    cancelledAdjustmentTotal,
+    cancelledResidualTotal,
   };
 }
