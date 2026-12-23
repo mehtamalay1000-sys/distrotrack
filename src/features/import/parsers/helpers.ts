@@ -388,6 +388,7 @@ export const PRODUCT_TABLE_HEADERS: RegExp[] = [
   /Sr\.?\s*No\.?\s+.*Description/i,
   /S\.?\s*No\.?\s+.*Material/i,
   /(?:Product\s+)?Code\s+Product\s+Description\s+MRP/i,
+  /Product\s+Description\s+MRP\s+Sales\s+Qty/i,
 
   // Invoice-style headers
   /Sr\.?\s*No\.?\s+.*(?:Description|Product).*(?:MRP|Rate|Price)/i,

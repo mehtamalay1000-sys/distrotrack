@@ -142,6 +142,21 @@ import { validateProductRow, type PDFTextItem } from '../helpers';
     parseProductTableFooterTotals(blankDzEaWithReturns, cols, 'Total: 1 12 156 6 150'),
     { freeQty: 12, totalQty: 150 }
   );
+
+  // 7d. Footer-only continuation page (W037P5007: Total: 2 76 168 63 1191 1191)
+  const contFooterItems: PDFTextItem[] = [
+    { text: 'Total:', x: 228, y: 88 },
+    { text: '2', x: 302, y: 88 },
+    { text: '76', x: 329, y: 88 },
+    { text: '168', x: 360, y: 88 },
+    { text: '63', x: 392, y: 88 },
+    { text: '1191', x: 420, y: 88 },
+    { text: '1191', x: 572, y: 88 },
+  ];
+  assert.deepEqual(
+    parseProductTableFooterTotals(contFooterItems, cols, 'Total: 2 76 168 63 1191 1191'),
+    { freeQty: 63, totalQty: 1191 }
+  );
 }
 
 console.log('SAP_FREE_QTY_REGRESSION_7_OF_7_PASSED');
